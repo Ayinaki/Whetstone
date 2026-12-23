@@ -1,0 +1,560 @@
+// Pure record, rank and tooltip logic for Whetstone. No host calls live here, so the
+// whole file can be tested with `calx test` without a server.
+module whetstone.core
+
+import std.nbt.{Tag}
+
+pub const RECORD_KEY: str = "whetstone"
+
+const COMPONENT_LORE: str = "minecraft:lore"
+const COMPONENT_DATA: str = "minecraft:custom_data"
+const COMPONENT_DAMAGE: str = "minecraft:damage"
+
+/// The settings that decide what counts and how the tooltip reads.
+pub struct Rules {
+    pub count_blocks: bool = true
+    pub count_kills: bool = true
+    pub count_damage_dealt: bool = true
+    pub count_damage_taken: bool = true
+    pub count_wear: bool = true
+    pub count_repairs: bool = true
+    pub track_tools: bool = true
+    pub track_weapons: bool = true
+    pub track_armour: bool = true
+    pub rank_thresholds: List<i64> = [25, 100, 400, 1500, 5000]
+    pub tooltip_style: String = "lines"
+}
+
+/// The lifetime record stored on one item.
+pub struct Record {
+    pub blocks: i64 = 0
+    pub kills: i64 = 0
+    pub dealt: i64 = 0
+    pub taken: i64 = 0
+    pub wear: i64 = 0
+    pub repairs: i64 = 0
+    /// The damage component value last seen on the stack.
+    pub damage: i64 = 0
+}
+
+struct Stat {
+    label: String
+    short: String
+    value: i64
+}
+
+/// The item path without its namespace.
+pub fn path_of(id: String) -> String {
+    if let at = id.find(":") {
+        return id[at + 1..].copy()
+    }
+    return id.copy()
+}
+
+pub fn is_tool(id: String) -> bool {
+    let path = path_of(id)
+    if path.ends_with("_pickaxe") or path.ends_with("_shovel") or path.ends_with("_hoe") or path.ends_with("_axe") {
+        return true
+    }
+    return path == "shears" or path == "flint_and_steel" or path == "fishing_rod" or path == "shield" or path == "brush"
+}
+
+pub fn is_weapon(id: String) -> bool {
+    let path = path_of(id)
+    // An axe is a weapon, a pickaxe is not, even though both names end in "axe".
+    if path.ends_with("_pickaxe") {
+        return false
+    }
+    if path.ends_with("_sword") or path.ends_with("_axe") {
+        return true
+    }
+    return path == "bow" or path == "crossbow" or path == "trident" or path == "mace"
+}
+
+pub fn is_armour(id: String) -> bool {
+    let path = path_of(id)
+    if path.ends_with("_helmet") or path.ends_with("_chestplate") or path.ends_with("_leggings") or path.ends_with("_boots") {
+        return true
+    }
+    return path == "elytra"
+}
+
+/// Whether the config tracks this item at all.
+pub fn tracked_kind(id: String, rules: Rules) -> bool {
+    if rules.track_tools and is_tool(id) {
+        return true
+    }
+    if rules.track_weapons and is_weapon(id) {
+        return true
+    }
+    if rules.track_armour and is_armour(id) {
+        return true
+    }
+    return false
+}
+
+/// Every counter contributes to the lifetime total, whichever toggles are on now.
+pub fn point_total(rec: Record) -> i64 {
+    return rec.blocks + rec.kills + rec.dealt + rec.taken + rec.wear + rec.repairs
+}
+
+pub fn record_empty(rec: Record) -> bool {
+    return point_total(rec) == 0
+}
+
+/// Damage amounts arrive as health points. Count each hit in whole points, at least one.
+pub fn damage_units(amount: f32) -> i64 {
+    if amount <= 0.0f32 {
+        return 0
+    }
+    var units = i64.saturate(amount + 0.5f32)
+    if units < 1 {
+        units = 1
+    }
+    return units
+}
+
+pub fn rank_name(points: i64, rules: Rules) -> String {
+    var reached: i64 = 0
+    for threshold in rules.rank_thresholds {
+        if threshold > 0 and points >= threshold {
+            reached += 1
+        }
+    }
+    return match reached {
+        0 => String("Fresh"),
+        1 => String("Whetted"),
+        2 => String("Honed"),
+        3 => String("Tempered"),
+        4 => String("Keen"),
+        _ => String("Peerless"),
+    }
+}
+
+/// The next rank threshold above `points`, if there is one.
+pub fn next_threshold(points: i64, rules: Rules) -> i64? {
+    var next: i64? = none
+    for threshold in rules.rank_thresholds {
+        if threshold <= 0 or threshold <= points {
+            continue
+        }
+        if let current = next {
+            if threshold < current {
+                next = some(threshold)
+            }
+        } else {
+            next = some(threshold)
+        }
+    }
+    return next
+}
+
+fn int_tag(tag: Tag) -> i64? {
+    return match tag {
+        Tag.Int(n) => some(i64(n)),
+        Tag.Long(n) => some(n),
+        Tag.Short(n) => some(i64(n)),
+        Tag.Byte(n) => some(i64(n)),
+        _ => none,
+    }
+}
+
+fn field_int(m: LinkedMap<String, Tag>, key: str, fallback: i64) -> i64 {
+    if let value = m.find(String(key)) {
+        if let n = int_tag(value) {
+            return n
+        }
+    }
+    return fallback
+}
+
+pub fn record_from_tag(tag: Tag) -> Record? {
+    let Tag.Compound(m) = tag else return none
+    return some(Record {
+        blocks: field_int(m.copy(), "blocks", 0),
+        kills: field_int(m.copy(), "kills", 0),
+        dealt: field_int(m.copy(), "dealt", 0),
+        taken: field_int(m.copy(), "taken", 0),
+        wear: field_int(m.copy(), "wear", 0),
+        repairs: field_int(m.copy(), "repairs", 0),
+        damage: field_int(m.copy(), "damage", 0),
+    })
+}
+
+pub fn record_to_tag(rec: Record) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("v"), Tag.Int(1))
+    if rec.blocks != 0 {
+        m.insert(String("blocks"), Tag.Long(rec.blocks))
+    }
+    if rec.kills != 0 {
+        m.insert(String("kills"), Tag.Long(rec.kills))
+    }
+    if rec.dealt != 0 {
+        m.insert(String("dealt"), Tag.Long(rec.dealt))
+    }
+    if rec.taken != 0 {
+        m.insert(String("taken"), Tag.Long(rec.taken))
+    }
+    if rec.wear != 0 {
+        m.insert(String("wear"), Tag.Long(rec.wear))
+    }
+    if rec.repairs != 0 {
+        m.insert(String("repairs"), Tag.Long(rec.repairs))
+    }
+    if rec.damage != 0 {
+        m.insert(String("damage"), Tag.Long(rec.damage))
+    }
+    return Tag.Compound(m)
+}
+
+pub fn item_id(stack: Tag) -> String? {
+    let Tag.Compound(m) = stack else return none
+    if let value = m.find(String("id")) {
+        if let Tag.String(id) = value {
+            return some(id.copy())
+        }
+    }
+    return none
+}
+
+fn components_of(m: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> {
+    if let value = m.find(String("components")) {
+        if let Tag.Compound(components) = value {
+            return components.copy()
+        }
+    }
+    return LinkedMap<String, Tag>()
+}
+
+fn custom_data_of(components: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> {
+    if let value = components.find(String(COMPONENT_DATA)) {
+        if let Tag.Compound(custom) = value {
+            return custom.copy()
+        }
+    }
+    return LinkedMap<String, Tag>()
+}
+
+pub fn read_record(stack: Tag) -> Record? {
+    let Tag.Compound(m) = stack else return none
+    let components = components_of(m.copy())
+    let custom = custom_data_of(components)
+    if let value = custom.find(String(RECORD_KEY)) {
+        return record_from_tag(value)
+    }
+    return none
+}
+
+pub fn stack_damage(stack: Tag) -> i64 {
+    let Tag.Compound(m) = stack else return 0
+    let components = components_of(m.copy())
+    if let value = components.find(String(COMPONENT_DAMAGE)) {
+        if let n = int_tag(value) {
+            if n > 0 {
+                return n
+            }
+        }
+    }
+    return 0
+}
+
+fn enabled_stats(rec: Record, rules: Rules) -> List<Stat> {
+    var out = List<Stat>()
+    if rules.count_blocks {
+        out.push(Stat { label: String("Blocks broken"), short: String("blocks"), value: rec.blocks })
+    }
+    if rules.count_kills {
+        out.push(Stat { label: String("Mobs killed"), short: String("kills"), value: rec.kills })
+    }
+    if rules.count_damage_dealt {
+        out.push(Stat { label: String("Damage dealt"), short: String("dealt"), value: rec.dealt })
+    }
+    if rules.count_damage_taken {
+        out.push(Stat { label: String("Damage taken"), short: String("taken"), value: rec.taken })
+    }
+    if rules.count_wear {
+        out.push(Stat { label: String("Durability lost"), short: String("wear"), value: rec.wear })
+    }
+    if rules.count_repairs {
+        out.push(Stat { label: String("Repairs"), short: String("repairs"), value: rec.repairs })
+    }
+    return out
+}
+
+/// The tooltip as (text, colour) pairs. An empty list means the item looks normal.
+pub fn tooltip_lines(rec: Record, rules: Rules) -> List<(String, String)> {
+    var lines = List<(String, String)>()
+    let points = point_total(rec)
+    if points == 0 {
+        return lines
+    }
+    let rank = rank_name(points, rules)
+    var stats = List<Stat>()
+    for st in enabled_stats(rec, rules) {
+        if st.value > 0 {
+            stats.push(st.copy())
+        }
+    }
+    if rules.tooltip_style == "compact" {
+        var summary = String()
+        for st in stats {
+            if not summary.is_empty() {
+                summary.push_str(", ")
+            }
+            summary.push_str("{st.short} {st.value}")
+        }
+        if summary.is_empty() {
+            lines.push(("Whetstone: {rank}", String("gold")))
+        } else {
+            lines.push(("Whetstone: {rank} | {summary}", String("gold")))
+        }
+        return lines
+    }
+    lines.push(("Whetstone: {rank}", String("gold")))
+    for st in stats {
+        let label = "{st.label}: {st.value}"
+        lines.push((label, String("gray")))
+    }
+    return lines
+}
+
+/// Lines for `/whetstone inspect`, including zero values for enabled stats.
+pub fn report_lines(rec: Record, rules: Rules) -> List<String> {
+    var out = List<String>()
+    let points = point_total(rec)
+    let rank = rank_name(points, rules)
+    if let next = next_threshold(points, rules) {
+        out.push("Rank: {rank} ({points} points, next rank at {next})")
+    } else {
+        out.push("Rank: {rank} ({points} points)")
+    }
+    for st in enabled_stats(rec, rules) {
+        out.push("{st.label}: {st.value}")
+    }
+    return out
+}
+
+fn is_our_line(line: Tag) -> bool {
+    let Tag.Compound(m) = line else return false
+    if let value = m.find(String("text")) {
+        if let Tag.String(text) = value {
+            return text.starts_with("Whetstone: ") or
+                text.starts_with("Blocks broken: ") or
+                text.starts_with("Mobs killed: ") or
+                text.starts_with("Damage dealt: ") or
+                text.starts_with("Damage taken: ") or
+                text.starts_with("Durability lost: ") or
+                text.starts_with("Repairs: ")
+        }
+    }
+    return false
+}
+
+/// Rewrites the stack with `rec`, or removes the record when it is `none`.
+/// Keeps every other component, custom data key and player lore line.
+fn build_stack(stack: Tag, rec: Record?, rules: Rules) -> Tag {
+    let Tag.Compound(m) = stack else return stack.copy()
+    var out = m.copy()
+    var components = components_of(m.copy())
+    var custom = custom_data_of(components.copy())
+    if let r = rec {
+        custom.insert(String(RECORD_KEY), record_to_tag(r))
+        components.insert(String(COMPONENT_DATA), Tag.Compound(custom))
+    } else {
+        _ = custom.remove(String(RECORD_KEY))
+        if custom.is_empty() {
+            _ = components.remove(String(COMPONENT_DATA))
+        } else {
+            components.insert(String(COMPONENT_DATA), Tag.Compound(custom))
+        }
+    }
+    var kept = List<Tag>()
+    if let value = components.find(String(COMPONENT_LORE)) {
+        if let Tag.List(lines) = value {
+            for line in lines {
+                if not is_our_line(line.copy()) {
+                    kept.push(line.copy())
+                }
+            }
+        }
+    }
+    if let r = rec {
+        for (text, color) in tooltip_lines(r, rules) {
+            var line = LinkedMap<String, Tag>()
+            line.insert(String("text"), Tag.String(text.copy()))
+            line.insert(String("color"), Tag.String(color.copy()))
+            line.insert(String("italic"), Tag.Byte(0))
+            kept.push(Tag.Compound(line))
+        }
+    }
+    if kept.is_empty() {
+        _ = components.remove(String(COMPONENT_LORE))
+    } else {
+        components.insert(String(COMPONENT_LORE), Tag.List(kept))
+    }
+    if components.is_empty() {
+        _ = out.remove(String("components"))
+    } else {
+        out.insert(String("components"), Tag.Compound(components))
+    }
+    return Tag.Compound(out)
+}
+
+fn reconciled(rec: Record, damage: i64, rules: Rules) -> Record {
+    var out = rec
+    if damage > rec.damage {
+        if rules.count_wear {
+            out.wear += damage - rec.damage
+        }
+    } else if damage < rec.damage {
+        if rules.count_repairs {
+            out.repairs += rec.damage - damage
+        }
+    }
+    out.damage = damage
+    return out
+}
+
+fn finish(stack: Tag, rec: Record, rules: Rules) -> (Tag, bool) {
+    let updated = build_stack(stack, some(rec), rules)
+    let changed = updated != stack
+    return (updated.copy(), changed)
+}
+
+fn unchanged(stack: Tag) -> (Tag, bool) {
+    return (stack.copy(), false)
+}
+
+/// A block broke with the stack in hand. The damage recorded is the value before this break's wear.
+pub fn on_block_break(stack: Tag, rules: Rules) -> (Tag, bool) {
+    let id = item_id(stack) else return unchanged(stack)
+    if not (rules.track_tools and is_tool(id)) {
+        return unchanged(stack)
+    }
+    let damage = stack_damage(stack)
+    var had = false
+    var rec = Record { damage: damage }
+    if let old = read_record(stack) {
+        had = true
+        rec = old
+    }
+    rec = reconciled(rec, damage, rules)
+    var counted = false
+    if rules.count_blocks {
+        rec.blocks += 1
+        counted = true
+    }
+    if not had and not counted and not (rules.count_wear or rules.count_repairs) {
+        return unchanged(stack)
+    }
+    return finish(stack, rec, rules)
+}
+
+/// A mob died to the stack. The snapshot's damage already includes the killing blow's wear.
+pub fn on_kill(stack: Tag, rules: Rules) -> (Tag, bool) {
+    let id = item_id(stack) else return unchanged(stack)
+    if not (rules.track_weapons and is_weapon(id)) {
+        return unchanged(stack)
+    }
+    let damage = stack_damage(stack)
+    var had = false
+    var rec = Record { damage: damage }
+    if let old = read_record(stack) {
+        had = true
+        rec = old
+    }
+    rec = reconciled(rec, damage, rules)
+    var counted = false
+    if rules.count_kills {
+        rec.kills += 1
+        counted = true
+    }
+    if not had and not counted and not (rules.count_wear or rules.count_repairs) {
+        return unchanged(stack)
+    }
+    return finish(stack, rec, rules)
+}
+
+/// A weapon in hand dealt damage.
+pub fn on_damage_dealt(stack: Tag, amount: f32, rules: Rules) -> (Tag, bool) {
+    let units = damage_units(amount)
+    if units <= 0 {
+        return unchanged(stack)
+    }
+    let id = item_id(stack) else return unchanged(stack)
+    if not (rules.track_weapons and is_weapon(id)) {
+        return unchanged(stack)
+    }
+    let damage = stack_damage(stack)
+    var had = false
+    var rec = Record { damage: damage }
+    if let old = read_record(stack) {
+        had = true
+        rec = old
+    }
+    rec = reconciled(rec, damage, rules)
+    var counted = false
+    if rules.count_damage_dealt {
+        rec.dealt += units
+        counted = true
+    }
+    if not had and not counted and not (rules.count_wear or rules.count_repairs) {
+        return unchanged(stack)
+    }
+    return finish(stack, rec, rules)
+}
+
+/// Worn armour took damage.
+pub fn on_damage_taken(stack: Tag, amount: f32, rules: Rules) -> (Tag, bool) {
+    let units = damage_units(amount)
+    if units <= 0 {
+        return unchanged(stack)
+    }
+    let id = item_id(stack) else return unchanged(stack)
+    if not (rules.track_armour and is_armour(id)) {
+        return unchanged(stack)
+    }
+    let damage = stack_damage(stack)
+    var had = false
+    var rec = Record { damage: damage }
+    if let old = read_record(stack) {
+        had = true
+        rec = old
+    }
+    rec = reconciled(rec, damage, rules)
+    var counted = false
+    if rules.count_damage_taken {
+        rec.taken += units
+        counted = true
+    }
+    if not had and not counted and not (rules.count_wear or rules.count_repairs) {
+        return unchanged(stack)
+    }
+    return finish(stack, rec, rules)
+}
+
+/// Catches up with wear or repairs that happened after the last count event.
+pub fn on_settle(stack: Tag, rules: Rules) -> (Tag, bool) {
+    let id = item_id(stack) else return unchanged(stack)
+    if not tracked_kind(id, rules) {
+        return unchanged(stack)
+    }
+    if not rules.count_wear and not rules.count_repairs {
+        return unchanged(stack)
+    }
+    let rec = read_record(stack) else return unchanged(stack)
+    let damage = stack_damage(stack)
+    if damage == rec.damage {
+        return unchanged(stack)
+    }
+    let next = reconciled(rec, damage, rules)
+    return finish(stack, next, rules)
+}
+
+/// Removes the record and our tooltip lines. Other data stays.
+pub fn clear_record(stack: Tag) -> (Tag, bool) {
+    let updated = build_stack(stack, none, Rules {})
+    let changed = updated != stack
+    return (updated.copy(), changed)
+}

@@ -1,0 +1,440 @@
+// Loads the built Whetstone plugin into Calcite's PluginHost from testing.md and drives real
+// events, config files and commands without a live server. Run through tests/run_host_test.sh.
+module test.whetstone_host_test
+
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_COMMAND, EVENT_BLOCK_BREAK, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EntitySnapshot, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, SCOPE_REGION}
+import plugin.host.{InventoryChange, OnlinePlayer, PlayerItems}
+import plugin.isolation.{Budget, Outcome}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.service_host.{Snapshot}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.fs.{read_text}
+import std.net.{Net}
+
+fn to_bytes(tag: Tag) -> List<u8> {
+    var out = List<u8>()
+    tag.write_any(mut out)!
+    return out
+}
+
+fn from_bytes(bytes: List<u8>) -> Tag {
+    if bytes.is_empty() {
+        return Tag.End
+    }
+    var at: usize = 0
+    var accounter = Accounter.new(2097152, 512)
+    return match read_any(bytes.copy(), mut at, mut accounter) {
+        ok(t) => t,
+        err(_) => panic("bad NBT bytes"),
+    }
+}
+
+fn plain(id: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(id)))
+    m.insert(String("count"), Tag.Int(1))
+    return Tag.Compound(m)
+}
+
+fn component(stack: Tag, key: str) -> Tag? {
+    let Tag.Compound(m) = stack else return none
+    if let value = m.find(String("components")) {
+        let Tag.Compound(components) = value else return none
+        if let found = components.find(String(key)) {
+            return some(found.copy())
+        }
+    }
+    return none
+}
+
+fn put_component(stack: Tag, key: str, value: Tag) -> Tag {
+    let Tag.Compound(m) = stack else return stack.copy()
+    var components = JavaHashMap<String, Tag>()
+    if let existing = m.find(String("components")) {
+        if let Tag.Compound(map) = existing {
+            components = map.copy()
+        }
+    }
+    components.insert(String(key), value.copy())
+    var out = m.copy()
+    out.insert(String("components"), Tag.Compound(components))
+    return Tag.Compound(out)
+}
+
+fn with_damage(stack: Tag, damage: i64) -> Tag {
+    return put_component(stack.copy(), "minecraft:damage", Tag.Int(i32.wrap(damage)))
+}
+
+fn lore_texts(stack: Tag) -> List<String> {
+    var out = List<String>()
+    if let value = component(stack, "minecraft:lore") {
+        if let Tag.List(lines) = value {
+            for line in lines {
+                if let Tag.Compound(m) = line {
+                    if let text = m.find(String("text")) {
+                        if let Tag.Str(s) = text {
+                            out.push(s.copy())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn custom_data(stack: Tag) -> JavaHashMap<String, Tag> {
+    if let value = component(stack, "minecraft:custom_data") {
+        if let Tag.Compound(map) = value {
+            return map
+        }
+    }
+    return JavaHashMap<String, Tag>()
+}
+
+fn has_whetstone(stack: Tag) -> bool {
+    return custom_data(stack).contains(String("whetstone"))
+}
+
+fn set_online(host: mut PluginHost, player: u64, world: u64, mode: u32, selected: u32, entity: u64) {
+    host.bindings.online = some(Shared([OnlinePlayer {
+        info: PlayerInfo { player: player, world: world, game_mode: mode },
+        name: String("Steve"),
+        region: 3u32,
+        selected_slot: selected,
+        snapshot: EntitySnapshot { entity: entity },
+    }]))
+}
+
+fn check_no_faults(host: mut PluginHost, what: str) {
+    for n in host.take_notices() {
+        match n {
+            Notice.Refused(id, problem) => panic("{what}: refused {id}: {why(problem, Locale.En)}"),
+            Notice.Faulted(f) => panic("{what}: {f.plugin} faulted: {f.message}"),
+            _ => {},
+        }
+    }
+}
+
+fn check_loaded(host: mut PluginHost) {
+    var loaded = false
+    for n in host.take_notices() {
+        match n {
+            Notice.Refused(id, problem) => panic("refused {id}: {why(problem, Locale.En)}"),
+            Notice.Faulted(f) => panic("{f.plugin} faulted: {f.message}"),
+            Notice.Loaded(id, version, _, _) => {
+                if id == "whetstone" and version == "0.1.0" {
+                    loaded = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(loaded, "whetstone 0.1.0 did not load")
+}
+
+fn block_fields(player: u64) -> List<u8> {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("player"), Tag.Long(i64.wrap(player)))
+    m.insert(String("pos"), Tag.IntArray([0, 64, 0]))
+    m.insert(String("state"), Tag.Int(1))
+    m.insert(String("drops"), Tag.List([]))
+    m.insert(String("xp"), Tag.Int(0))
+    return to_bytes(Tag.Compound(m))
+}
+
+fn death_fields(killer: u64, weapon: Tag) -> List<u8> {
+    let mob = AbiHandle.make(HANDLE_ENTITY, 21, 1).raw
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("entity"), Tag.Long(i64.wrap(mob)))
+    m.insert(String("killer"), Tag.Long(i64.wrap(killer)))
+    m.insert(String("weapon"), weapon.copy())
+    m.insert(String("drops"), Tag.List([]))
+    m.insert(String("xp"), Tag.Int(0))
+    return to_bytes(Tag.Compound(m))
+}
+
+fn damage_fields(entity: u64, attacker: u64, amount: f32) -> List<u8> {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("entity"), Tag.Long(i64.wrap(entity)))
+    m.insert(String("attacker"), Tag.Long(i64.wrap(attacker)))
+    m.insert(String("source"), Tag.Long(i64(0)))
+    m.insert(String("amount"), Tag.Float(amount))
+    m.insert(String("knockback"), Tag.Double(0.0))
+    return to_bytes(Tag.Compound(m))
+}
+
+fn command_input(action: str, player: u64) -> List<u8> {
+    var args = JavaHashMap<String, Tag>()
+    args.insert(String("action"), Tag.Str(String(action)))
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("command"), Tag.Str("whetstone"))
+    m.insert(String("sender"), Tag.Str("player"))
+    m.insert(String("player"), Tag.Long(i64.wrap(player)))
+    m.insert(String("args"), Tag.Compound(args))
+    return to_bytes(Tag.Compound(m))
+}
+
+fn suggest_input(partial: str, player: u64) -> List<u8> {
+    var s = JavaHashMap<String, Tag>()
+    s.insert(String("arg"), Tag.Str("action"))
+    s.insert(String("partial"), Tag.Str(String(partial)))
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("command"), Tag.Str("whetstone"))
+    m.insert(String("sender"), Tag.Str("player"))
+    m.insert(String("player"), Tag.Long(i64.wrap(player)))
+    m.insert(String("args"), Tag.Compound(JavaHashMap<String, Tag>()))
+    m.insert(String("suggest"), Tag.Compound(s))
+    return to_bytes(Tag.Compound(m))
+}
+
+fn replies_of(outcome: own Outcome) -> (String, bool) {
+    var joined = String()
+    var failed = false
+    for (bytes, failure) in outcome.effects.replies {
+        if failure {
+            failed = true
+        }
+        let tag = from_bytes(bytes.copy())
+        joined.push_str(tag.to_snbt())
+        joined.push_str(" | ")
+    }
+    return (joined.copy(), failed)
+}
+
+fn last_stack(change: own InventoryChange) -> Tag {
+    let stack = change.stack else return Tag.End
+    return stack.copy()
+}
+
+fn tick_and_publish(host: mut PluginHost, tape: mut Link, player: u64, uuid: Uuid, op_level: i32, tick: i64) {
+    host.new_tick()
+    host.start_service_tick(tick, tick, tick)
+    host.publish_services(Snapshot { players: [(player, uuid, op_level)] }, mut tape)
+}
+
+fn main() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 1).raw
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let entity = AbiHandle.make(HANDLE_ENTITY, 7, 1).raw
+    let mob = AbiHandle.make(HANDLE_ENTITY, 9, 1).raw
+    let uuid = Uuid.new(11, 22)
+    var tape = Link.record(Net.new()!)
+
+    // First host: default config, block breaks, kills, damage and commands.
+    let settings = Settings { dir: String("plugins"), cache: String("cache"), reports: String("reports"), trusted: [String("whetstone")], universe: String("universe") }
+    var host = PluginHost.start(settings, [])
+    check_loaded(mut host)
+    let written_config = read_text("plugins/whetstone/config.toml")! ?? String()
+    assert(written_config.contains("count_blocks = true"), "config default count_blocks: {written_config}")
+    assert(written_config.contains("track_armour = true"), "config default track_armour")
+    assert(written_config.contains("rank_thresholds = [") and written_config.contains("25,") and written_config.contains("5000,"), "config default thresholds")
+    assert(written_config.contains("tooltip_style = \"lines\""), "config default style")
+
+    host.bindings.region = 3u32
+    host.bindings.region_world = world
+    set_online(mut host, player, world, 0u32, 0u32, entity)
+    var slots = List<Tag?>()
+    for _ in 0..41 {
+        slots.push(none)
+    }
+    slots[0] = some(plain("minecraft:diamond_pickaxe"))
+    host.bindings.inventories = some(Shared([PlayerItems { player: player, slots: slots }]))
+    tick_and_publish(mut host, mut tape, player, uuid, 2, 1)
+
+    // First block break records one block and a tooltip.
+    _ = host.dispatch_fields(EVENT_BLOCK_BREAK, SCOPE_REGION, block_fields(player))
+    check_no_faults(mut host, "first block break")
+    assert(host.inventory_changes.len() == 1, "one inventory change, got {host.inventory_changes.len()}")
+    let first_change = host.inventory_changes[0].copy()
+    assert(first_change.player == player and first_change.slot == 0u32, "slot 0 changed")
+    let after_first = last_stack(first_change.copy())
+    assert(has_whetstone(after_first), "record stored in custom_data")
+    assert(lore_texts(after_first) == [String("Whetstone: Fresh"), String("Blocks broken: 1")], "tooltip {lore_texts(after_first)}")
+
+    // Wear between breaks is counted as a delta.
+    var next_slots = List<Tag?>()
+    for _ in 0..41 {
+        next_slots.push(none)
+    }
+    next_slots[0] = some(with_damage(after_first.copy(), 2))
+    host.bindings.inventories = some(Shared([PlayerItems { player: player, slots: next_slots }]))
+    host.inventory_changes.clear()
+    _ = host.dispatch_fields(EVENT_BLOCK_BREAK, SCOPE_REGION, block_fields(player))
+    check_no_faults(mut host, "second block break")
+    assert(host.inventory_changes.len() == 1, "second change")
+    let after_wear = last_stack(host.inventory_changes[0].copy())
+    assert(lore_texts(after_wear) == [String("Whetstone: Fresh"), String("Blocks broken: 2"), String("Durability lost: 2")], "wear tooltip {lore_texts(after_wear)}")
+
+    // A stick gets no record and no write.
+    var stick_slots = List<Tag?>()
+    for _ in 0..41 {
+        stick_slots.push(none)
+    }
+    stick_slots[0] = some(plain("minecraft:stick"))
+    host.bindings.inventories = some(Shared([PlayerItems { player: player, slots: stick_slots }]))
+    host.inventory_changes.clear()
+    _ = host.dispatch_fields(EVENT_BLOCK_BREAK, SCOPE_REGION, block_fields(player))
+    assert(host.inventory_changes.is_empty(), "stick is not written")
+
+    // Creative mode breaks count nothing.
+    var pick_slots = List<Tag?>()
+    for _ in 0..41 {
+        pick_slots.push(none)
+    }
+    pick_slots[0] = some(plain("minecraft:diamond_pickaxe"))
+    host.bindings.inventories = some(Shared([PlayerItems { player: player, slots: pick_slots }]))
+    set_online(mut host, player, world, 1u32, 0u32, entity)
+    host.inventory_changes.clear()
+    _ = host.dispatch_fields(EVENT_BLOCK_BREAK, SCOPE_REGION, block_fields(player))
+    assert(host.inventory_changes.is_empty(), "creative breaks are skipped")
+    set_online(mut host, player, world, 0u32, 0u32, entity)
+
+    // A kill counts on the held sword.
+    let sword = plain("minecraft:diamond_sword")
+    var sword_slots = List<Tag?>()
+    for _ in 0..41 {
+        sword_slots.push(none)
+    }
+    sword_slots[0] = some(sword.copy())
+    host.bindings.inventories = some(Shared([PlayerItems { player: player, slots: sword_slots }]))
+    host.inventory_changes.clear()
+    _ = host.dispatch_fields(EVENT_ENTITY_DEATH, SCOPE_REGION, death_fields(player, sword))
+    check_no_faults(mut host, "kill")
+    assert(host.inventory_changes.len() == 1, "kill writes the sword")
+    let killed = last_stack(host.inventory_changes[0].copy())
+    assert(lore_texts(killed) == [String("Whetstone: Fresh"), String("Mobs killed: 1")], "kill tooltip {lore_texts(killed)}")
+
+    // Damage dealt and taken through the entity_damage handler. The server does not fire this
+    // event yet, so PluginHost is the only place it runs today.
+    var fight_slots = List<Tag?>()
+    for _ in 0..41 {
+        fight_slots.push(none)
+    }
+    fight_slots[0] = some(plain("minecraft:diamond_sword"))
+    fight_slots[38] = some(plain("minecraft:diamond_chestplate"))
+    host.bindings.inventories = some(Shared([PlayerItems { player: player, slots: fight_slots }]))
+    host.inventory_changes.clear()
+    _ = host.dispatch_fields(EVENT_ENTITY_DAMAGE, SCOPE_REGION, damage_fields(mob, entity, 4.5f32))
+    check_no_faults(mut host, "damage dealt")
+    assert(host.inventory_changes.len() == 1 and host.inventory_changes[0].slot == 0u32, "sword dealt damage")
+    let hit_sword = last_stack(host.inventory_changes[0].copy())
+    assert(lore_texts(hit_sword) == [String("Whetstone: Fresh"), String("Damage dealt: 5")], "dealt tooltip {lore_texts(hit_sword)}")
+    host.inventory_changes.clear()
+    _ = host.dispatch_fields(EVENT_ENTITY_DAMAGE, SCOPE_REGION, damage_fields(entity, mob, 3.0f32))
+    check_no_faults(mut host, "damage taken")
+    assert(host.inventory_changes.len() == 1 and host.inventory_changes[0].slot == 38u32, "armour took damage")
+    let hit_chest = last_stack(host.inventory_changes[0].copy())
+    assert(lore_texts(hit_chest) == [String("Whetstone: Fresh"), String("Damage taken: 3")], "taken tooltip {lore_texts(hit_chest)}")
+
+    // Inspect a recorded sword.
+    var inspect_slots = List<Tag?>()
+    for _ in 0..41 {
+        inspect_slots.push(none)
+    }
+    inspect_slots[0] = some(hit_sword.copy())
+    host.bindings.inventories = some(Shared([PlayerItems { player: player, slots: inspect_slots }]))
+    host.inventory_changes.clear()
+    let (inspect_text, inspect_failed) = replies_of(host.call(0, "command", SCOPE_REGION, Budget.Tick, CALL_KIND_COMMAND, 0, command_input("inspect", player)))
+    check_no_faults(mut host, "inspect")
+    assert(not inspect_failed, "inspect succeeds: {inspect_text}")
+    assert(inspect_text.contains("Whetstone record for minecraft:diamond_sword"), "inspect names the item: {inspect_text}")
+    assert(inspect_text.contains("Damage dealt: 5"), "inspect shows damage: {inspect_text}")
+    assert(inspect_text.contains("Rank: Fresh"), "inspect shows rank: {inspect_text}")
+
+    // Reset as an operator clears the record and tooltip.
+    host.inventory_changes.clear()
+    let (reset_text, reset_failed) = replies_of(host.call(0, "command", SCOPE_REGION, Budget.Tick, CALL_KIND_COMMAND, 0, command_input("reset", player)))
+    check_no_faults(mut host, "reset")
+    assert(not reset_failed and reset_text.contains("Cleared the Whetstone record"), "reset reply: {reset_text}")
+    assert(host.inventory_changes.len() == 1, "reset writes the stack")
+    let cleared = last_stack(host.inventory_changes[0].copy())
+    assert(not has_whetstone(cleared), "record removed")
+    assert(lore_texts(cleared).is_empty() and component(cleared, "minecraft:lore") == none, "tooltip removed")
+
+    // Inspect after reset says there is no record.
+    let (empty_text, empty_failed) = replies_of(host.call(0, "command", SCOPE_REGION, Budget.Tick, CALL_KIND_COMMAND, 0, command_input("inspect", player)))
+    assert(not empty_failed and empty_text.contains("no Whetstone record yet"), "empty inspect: {empty_text}")
+
+    // A player without the reset node is refused and nothing is written.
+    tick_and_publish(mut host, mut tape, player, uuid, 0, 2)
+    host.inventory_changes.clear()
+    let (denied_text, denied_failed) = replies_of(host.call(0, "command", SCOPE_REGION, Budget.Tick, CALL_KIND_COMMAND, 0, command_input("reset", player)))
+    check_no_faults(mut host, "denied reset")
+    assert(denied_failed and denied_text.contains("permission"), "reset needs permission: {denied_text}")
+    assert(host.inventory_changes.is_empty(), "denied reset writes nothing")
+
+    // Reload reports the active config and how to apply edits.
+    tick_and_publish(mut host, mut tape, player, uuid, 2, 3)
+    let (reload_text, reload_failed) = replies_of(host.call(0, "command", SCOPE_REGION, Budget.Tick, CALL_KIND_COMMAND, 0, command_input("reload", player)))
+    check_no_faults(mut host, "reload")
+    assert(not reload_failed, "reload succeeds: {reload_text}")
+    assert(reload_text.contains("/calcite plugin reload whetstone"), "reload names the host command: {reload_text}")
+    assert(reload_text.contains("Active settings: lines tooltip"), "reload shows active style: {reload_text}")
+    assert(reload_text.contains("blocks on") and reload_text.contains("armour on"), "reload shows active toggles: {reload_text}")
+
+    // Unknown action explains the choices.
+    let (bad_text, bad_failed) = replies_of(host.call(0, "command", SCOPE_REGION, Budget.Tick, CALL_KIND_COMMAND, 0, command_input("frobnicate", player)))
+    assert(bad_failed and bad_text.contains("Use /whetstone inspect"), "unknown action: {bad_text}")
+
+    // Action suggestions come from the command part.
+    _ = host.call(0, "command", SCOPE_REGION, Budget.Tick, CALL_KIND_COMMAND, 0, suggest_input("re", player))
+    let suggested = from_bytes(host.output(0))
+    let Tag.List(options) = suggested else panic("suggestions are a list")
+    assert(options.len() == 2, "two matches for re, got {options.len()}")
+    assert(options[0].to_snbt().contains("reset") and options[1].to_snbt().contains("reload"), "suggested reset and reload")
+
+    check_no_faults(mut host, "first host")
+    host.shutdown()
+
+    // Second host: operator config already on disk with compact tooltips, blocks off and custom ranks.
+    let settings2 = Settings { dir: String("plugins2"), cache: String("cache2"), reports: String("reports2"), trusted: [String("whetstone")], universe: String("universe2") }
+    var host2 = PluginHost.start(settings2, [])
+    check_loaded(mut host2)
+    let custom_config = read_text("plugins2/whetstone/config.toml")! ?? String()
+    assert(custom_config.contains("tooltip_style = \"compact\""), "custom style kept: {custom_config}")
+    assert(custom_config.contains("count_blocks = false"), "custom blocks toggle kept")
+    assert(custom_config.contains("rank_thresholds = [1, 5, 10, 20, 40]"), "custom thresholds kept")
+    assert(custom_config.contains("count_kills = true"), "missing defaults added")
+
+    host2.bindings.region = 3u32
+    host2.bindings.region_world = world
+    set_online(mut host2, player, world, 0u32, 0u32, entity)
+    var custom_slots = List<Tag?>()
+    for _ in 0..41 {
+        custom_slots.push(none)
+    }
+    custom_slots[0] = some(plain("minecraft:iron_pickaxe"))
+    host2.bindings.inventories = some(Shared([PlayerItems { player: player, slots: custom_slots }]))
+    tick_and_publish(mut host2, mut tape, player, uuid, 0, 1)
+
+    // Blocks are off, so the first break only stores a hidden wear baseline.
+    _ = host2.dispatch_fields(EVENT_BLOCK_BREAK, SCOPE_REGION, block_fields(player))
+    check_no_faults(mut host2, "custom first break")
+    assert(host2.inventory_changes.len() == 1, "baseline write")
+    let baseline = last_stack(host2.inventory_changes[0].copy())
+    assert(has_whetstone(baseline), "hidden baseline is stored")
+    assert(lore_texts(baseline).is_empty() and component(baseline, "minecraft:lore") == none, "no tooltip for empty record")
+
+    // Wear turns the record visible in compact style with the custom rank.
+    var worn_slots = List<Tag?>()
+    for _ in 0..41 {
+        worn_slots.push(none)
+    }
+    worn_slots[0] = some(with_damage(baseline.copy(), 2))
+    host2.bindings.inventories = some(Shared([PlayerItems { player: player, slots: worn_slots }]))
+    host2.inventory_changes.clear()
+    _ = host2.dispatch_fields(EVENT_BLOCK_BREAK, SCOPE_REGION, block_fields(player))
+    check_no_faults(mut host2, "custom second break")
+    assert(host2.inventory_changes.len() == 1, "wear write")
+    let worn = last_stack(host2.inventory_changes[0].copy())
+    assert(lore_texts(worn) == [String("Whetstone: Whetted | wear 2")], "compact tooltip {lore_texts(worn)}")
+
+    check_no_faults(mut host2, "second host")
+    host2.shutdown()
+    println("host ok")
+}

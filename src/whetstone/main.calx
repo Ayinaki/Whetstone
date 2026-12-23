@@ -1,0 +1,425 @@
+// Whetstone: a service record on every tool, weapon and piece of armour.
+module whetstone.main
+
+import calcite.{AbiError, GAME_MODE_CREATIVE, GAME_MODE_SPECTATOR, GlobalCtx, Inventory, Player, RegionCtx}
+import calcite.attrs.{Access, Priority, config, on, permission, plugin, task}
+import calcite.kit.{CommandInput, Event, Part, TaskOn, Text, arg_spec, arg_text, command_spec, from_bytes, is_command, reply, suggest, to_bytes}
+import std.bytes.{put_u64_le, u64_le}
+import std.nbt.{Tag}
+import whetstone.core.{Record, Rules, clear_record, is_armour, is_tool, is_weapon, item_id, on_block_break, on_damage_dealt, on_damage_taken, on_kill, on_settle, read_record, record_empty, report_lines}
+
+@plugin(id: "whetstone", name: "Whetstone", version: "0.1.0")
+pub struct Whetstone {
+    config: Config
+    inspect_permission: InspectPermission
+    reset_permission: ResetPermission
+    reload_permission: ReloadPermission
+    commands: Commands
+    blocks: Blocks
+    kills: Kills
+    hit: Hit
+    settle: Settle
+}
+
+@config
+pub struct Config {
+    /// Count blocks broken with tools.
+    pub count_blocks: bool = true
+    /// Count mobs killed with weapons.
+    pub count_kills: bool = true
+    /// Count damage dealt with weapons.
+    pub count_damage_dealt: bool = true
+    /// Count damage taken while wearing armour.
+    pub count_damage_taken: bool = true
+    /// Count durability lost on tracked items.
+    pub count_wear: bool = true
+    /// Count durability restored by repairs.
+    pub count_repairs: bool = true
+    /// Track tools such as pickaxes, shovels, hoes, axes, shears, flint and steel, fishing rods, shields and brushes.
+    pub track_tools: bool = true
+    /// Track weapons such as swords, axes, bows, crossbows, tridents and maces.
+    pub track_weapons: bool = true
+    /// Track armour such as helmets, chestplates, leggings, boots and elytra.
+    pub track_armour: bool = true
+    /// Point thresholds for the ranks after Fresh, from lowest to highest.
+    pub rank_thresholds: List<i64> = [25, 100, 400, 1500, 5000]
+    /// Tooltip style: "lines" shows one line per stat, "compact" shows one line.
+    pub tooltip_style: String = "lines"
+}
+
+@permission("whetstone.inspect")
+pub struct InspectPermission {}
+
+@permission("whetstone.reset", default: Access.Op, level: 2)
+pub struct ResetPermission {}
+
+@permission("whetstone.reload", default: Access.Op, level: 2)
+pub struct ReloadPermission {}
+
+fn rules_from(cfg: Config) -> Rules {
+    return Rules {
+        count_blocks: cfg.count_blocks,
+        count_kills: cfg.count_kills,
+        count_damage_dealt: cfg.count_damage_dealt,
+        count_damage_taken: cfg.count_damage_taken,
+        count_wear: cfg.count_wear,
+        count_repairs: cfg.count_repairs,
+        track_tools: cfg.track_tools,
+        track_weapons: cfg.track_weapons,
+        track_armour: cfg.track_armour,
+        rank_thresholds: cfg.rank_thresholds.copy(),
+        tooltip_style: cfg.tooltip_style.copy(),
+    }
+}
+
+fn schedule_settle(ctx: RegionCtx, player: Player, slot: u32) {
+    var captures = List<u8>()
+    put_u64_le(mut captures, player.raw)
+    captures.push(u8.wrap(slot))
+    if let err(_) = Settle.after(ctx, TaskOn.Player(player), 1, 0, captures) {
+        return
+    }
+}
+
+// Block breaks are observed after cancellation is settled, so a refused break counts nothing.
+@on("block_break", priority: Priority.Observe)
+pub fn blocks(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() {
+        return
+    }
+    let player = e.player("player") else return
+    let mode = try ctx.player_game_mode(player)
+    if mode == GAME_MODE_CREATIVE or mode == GAME_MODE_SPECTATOR {
+        return
+    }
+    let rules = rules_from(try Config.get(ctx))
+    let bag = try ctx.player_inventory(player)
+    let slot = try ctx.player_selected_slot(player)
+    let raw = try ctx.inventory_get(bag, slot)
+    if raw.is_empty() {
+        return
+    }
+    let stack = try from_bytes(raw)
+    let id = item_id(stack) else return
+    if not (rules.track_tools and is_tool(id)) {
+        return
+    }
+    let (updated, changed) = on_block_break(stack, rules)
+    if changed {
+        try ctx.inventory_set(bag, slot, to_bytes(updated))
+    }
+    if rules.count_wear or rules.count_repairs {
+        schedule_settle(ctx, player, slot)
+    }
+}
+
+fn weapon_id_of(e: Event) -> String? {
+    let Tag.Compound(weapon) = e.fields.find(String("weapon")) else return none
+    if let value = weapon.find(String("id")) {
+        if let Tag.String(id) = value {
+            return some(id.copy())
+        }
+    }
+    return none
+}
+
+// One kill counts once, on the stack the killer actually used.
+@on("entity_death")
+pub fn kills(ctx: RegionCtx, e: Event) ! AbiError {
+    let killer = e.player("killer") else return
+    let mode = try ctx.player_game_mode(killer)
+    if mode == GAME_MODE_CREATIVE or mode == GAME_MODE_SPECTATOR {
+        return
+    }
+    let weapon_id = weapon_id_of(e) else return
+    let rules = rules_from(try Config.get(ctx))
+    if not (rules.track_weapons and is_weapon(weapon_id)) {
+        return
+    }
+    let bag = try ctx.player_inventory(killer)
+    var slot = try ctx.player_selected_slot(killer)
+    var found = false
+    let selected_raw = try ctx.inventory_get(bag, slot)
+    if not selected_raw.is_empty() {
+        let ok(selected_stack) = from_bytes(selected_raw) else return
+        if let id = item_id(selected_stack) {
+            if id == weapon_id {
+                found = true
+            }
+        }
+    }
+    if not found {
+        let offhand_raw = try ctx.inventory_get(bag, 40u32)
+        if not offhand_raw.is_empty() {
+            let ok(offhand_stack) = from_bytes(offhand_raw) else return
+            if let id = item_id(offhand_stack) {
+                if id == weapon_id {
+                    slot = 40u32
+                    found = true
+                }
+            }
+        }
+    }
+    if not found {
+        return
+    }
+    let raw = try ctx.inventory_get(bag, slot)
+    if raw.is_empty() {
+        return
+    }
+    let stack = try from_bytes(raw)
+    let (updated, changed) = on_kill(stack, rules)
+    if changed {
+        try ctx.inventory_set(bag, slot, to_bytes(updated))
+    }
+    if rules.count_wear or rules.count_repairs {
+        schedule_settle(ctx, killer, slot)
+    }
+}
+
+fn find_player(ctx: RegionCtx, raw: u64) -> Player? ! AbiError {
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        if info.player == raw {
+            return some(p)
+        }
+        match ctx.player_entity(p) {
+            ok(entity) => if entity.raw == raw { return some(p) },
+            err(_) => {},
+        }
+    }
+    return none
+}
+
+fn count_dealt(ctx: RegionCtx, p: Player, amount: f32, rules: Rules) ! AbiError {
+    let bag = try ctx.player_inventory(p)
+    let slot = try ctx.player_selected_slot(p)
+    let raw = try ctx.inventory_get(bag, slot)
+    if raw.is_empty() {
+        return
+    }
+    let stack = try from_bytes(raw)
+    let id = item_id(stack) else return
+    if not (rules.track_weapons and is_weapon(id)) {
+        return
+    }
+    let (updated, changed) = on_damage_dealt(stack, amount, rules)
+    if changed {
+        try ctx.inventory_set(bag, slot, to_bytes(updated))
+    }
+    if rules.count_wear or rules.count_repairs {
+        schedule_settle(ctx, p, slot)
+    }
+}
+
+fn count_taken(ctx: RegionCtx, p: Player, amount: f32, rules: Rules) ! AbiError {
+    let bag = try ctx.player_inventory(p)
+    for slot in 36u32..40u32 {
+        let raw = try ctx.inventory_get(bag, slot)
+        if raw.is_empty() {
+            continue
+        }
+        let stack = try from_bytes(raw)
+        let id = item_id(stack) else continue
+        if not (rules.track_armour and is_armour(id)) {
+            continue
+        }
+        let (updated, changed) = on_damage_taken(stack, amount, rules)
+        if changed {
+            try ctx.inventory_set(bag, slot, to_bytes(updated))
+        }
+        if rules.count_wear or rules.count_repairs {
+            schedule_settle(ctx, p, slot)
+        }
+    }
+}
+
+// Damage dealt to a weapon in hand and damage taken by worn armour. The event is not
+// dispatched by the server yet; the handler is ready for when it is.
+@on("entity_damage", priority: Priority.Observe)
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() {
+        return
+    }
+    let amount: f32 = e.get("amount") ?? 0.0f32
+    if amount <= 0.0f32 {
+        return
+    }
+    let rules = rules_from(try Config.get(ctx))
+    let attacker_raw: u64? = e.get("attacker")
+    if let raw = attacker_raw {
+        if let attacker = try find_player(ctx, raw) {
+            let mode = try ctx.player_game_mode(attacker)
+            if mode != GAME_MODE_CREATIVE and mode != GAME_MODE_SPECTATOR {
+                try count_dealt(ctx, attacker, amount, rules)
+            }
+        }
+    }
+    let victim_raw: u64? = e.get("entity")
+    if let raw = victim_raw {
+        if let victim = try find_player(ctx, raw) {
+            let mode = try ctx.player_game_mode(victim)
+            if mode != GAME_MODE_CREATIVE and mode != GAME_MODE_SPECTATOR {
+                try count_taken(ctx, victim, amount, rules)
+            }
+        }
+    }
+}
+
+// Runs one tick after a count event to catch the wear that the server applies to the stack.
+@task
+pub fn settle(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    if captures.len() != 9 {
+        return
+    }
+    let player = Player { raw: u64_le(captures.copy(), 0) }
+    let slot = u32(captures[8])
+    let rules = rules_from(try Config.get(ctx))
+    if not rules.count_wear and not rules.count_repairs {
+        return
+    }
+    let ok(bag) = ctx.player_inventory(player) else return
+    let ok(raw) = ctx.inventory_get(bag, slot) else return
+    if raw.is_empty() {
+        return
+    }
+    let ok(stack) = from_bytes(raw) else return
+    let (updated, changed) = on_settle(stack, rules)
+    if changed {
+        try ctx.inventory_set(bag, slot, to_bytes(updated))
+    }
+}
+
+fn on_off(value: bool) -> String {
+    if value {
+        return String("on")
+    }
+    return String("off")
+}
+
+/// What the held stack's record says, or that it has none yet.
+fn show_record(ctx: RegionCtx, bag: Inventory, slot: u32, rules: Rules) ! Text {
+    let raw = try ctx.inventory_get(bag, slot)
+    if raw.is_empty() {
+        fail Text.plain("Hold an item to inspect.")
+    }
+    let stack = try from_bytes(raw)
+    let id = item_id(stack) else fail Text.plain("Hold an item to inspect.")
+    let rec = match read_record(stack) {
+        some(found) => found,
+        none => Record {},
+    }
+    if record_empty(rec) {
+        try reply(ctx, Text.plain("This item has no Whetstone record yet."), false)
+        return
+    }
+    try reply(ctx, Text.plain("Whetstone record for {id}"), false)
+    for line in report_lines(rec, rules) {
+        try reply(ctx, Text.plain(line), false)
+    }
+}
+
+fn clear_held(ctx: RegionCtx, bag: Inventory, slot: u32) ! Text {
+    let raw = try ctx.inventory_get(bag, slot)
+    if raw.is_empty() {
+        fail Text.plain("Hold an item to reset.")
+    }
+    let stack = try from_bytes(raw)
+    let (cleared, changed) = clear_record(stack)
+    if not changed {
+        try reply(ctx, Text.plain("This item has no Whetstone record."), false)
+        return
+    }
+    try ctx.inventory_set(bag, slot, to_bytes(cleared))
+    try reply(ctx, Text.plain("Cleared the Whetstone record on this item."), false)
+}
+
+fn show_reload(ctx: RegionCtx, rules: Rules) ! Text {
+    try reply(ctx, Text.plain("Whetstone reads config.toml when the plugin loads."), false)
+    try reply(ctx, Text.plain("Run /calcite plugin reload whetstone to apply edits."), false)
+    let style = if rules.tooltip_style == "compact" { String("compact") } else { String("lines") }
+    let counts = "blocks {on_off(rules.count_blocks)}, kills {on_off(rules.count_kills)}, damage dealt {on_off(rules.count_damage_dealt)}, damage taken {on_off(rules.count_damage_taken)}, durability lost {on_off(rules.count_wear)}, repairs {on_off(rules.count_repairs)}"
+    let kinds = "tools {on_off(rules.track_tools)}, weapons {on_off(rules.track_weapons)}, armour {on_off(rules.track_armour)}"
+    try reply(ctx, Text.plain("Active settings: {style} tooltip. Counts: {counts}. Kinds: {kinds}."), false)
+}
+
+fn run(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {
+    let raw = (try arg_text(cmd, "action")) ?? String("")
+    let action = raw.to_lower_root()
+    let rules = rules_from(try Config.get(ctx))
+    if action == "inspect" {
+        let bag = try ctx.player_inventory(p)
+        let slot = try ctx.player_selected_slot(p)
+        try show_record(ctx, bag, slot, rules)
+        return
+    }
+    if action == "reset" {
+        if not (try ResetPermission.check(ctx, p)) {
+            fail Text.plain("You do not have permission to reset service records.")
+        }
+        let bag = try ctx.player_inventory(p)
+        let slot = try ctx.player_selected_slot(p)
+        try clear_held(ctx, bag, slot)
+        return
+    }
+    if action == "reload" {
+        if not (try ReloadPermission.check(ctx, p)) {
+            fail Text.plain("You do not have permission to reload Whetstone.")
+        }
+        try show_reload(ctx, rules)
+        return
+    }
+    fail Text.plain("Use /whetstone inspect, /whetstone reset or /whetstone reload.")
+}
+
+fn suggest_actions(ctx: RegionCtx, cmd: CommandInput) ! AbiError {
+    var partial = String()
+    if let (_, typed) = cmd.suggest {
+        partial = typed.to_lower_root()
+    }
+    var options = List<String>()
+    for name in ["inspect", "reset", "reload"] {
+        if name.starts_with(partial) {
+            options.push(String(name))
+        }
+    }
+    try suggest(ctx, options)
+}
+
+pub struct Commands {}
+
+impl Part for Commands {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let action = arg_spec("action", "word", LinkedMap<String, Tag>(), true)
+        _ = try ctx.command_register(command_spec([String("whetstone")], [action], 0, "whetstone.inspect", "region"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if not is_command(kind) {
+            return none
+        }
+        let ok(cmd) = CommandInput.read(data) else return none
+        if cmd.command != "whetstone" {
+            return none
+        }
+        let ctx = RegionCtx { token: token }
+        if cmd.suggest != none {
+            if let err(e) = suggest_actions(ctx, cmd) {
+                return some(e.code)
+            }
+            return some(0)
+        }
+        let p = cmd.sender.player() else {
+            if let err(e) = reply(ctx, Text.plain("Only a player can use this command."), true) {
+                return some(e.code)
+            }
+            return some(0)
+        }
+        if let err(text) = run(ctx, cmd, p) {
+            if let err(e) = reply(ctx, text, true) {
+                return some(e.code)
+            }
+        }
+        return some(0)
+    }
+}

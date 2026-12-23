@@ -1,0 +1,444 @@
+// Unit tests for the pure Whetstone logic. Run with `calx test src/whetstone/core_test.calx`.
+module whetstone.core_test
+
+import std.nbt.{Tag}
+import whetstone.core.{Record, Rules, clear_record, damage_units, is_armour, is_tool, is_weapon, item_id, next_threshold, on_block_break, on_damage_dealt, on_damage_taken, on_kill, on_settle, point_total, rank_name, read_record, record_empty, record_from_tag, report_lines, stack_damage, tooltip_lines}
+
+fn plain(id: str) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("id"), Tag.String(String(id)))
+    m.insert(String("count"), Tag.Int(1))
+    return Tag.Compound(m)
+}
+
+fn component(stack: Tag, key: str) -> Tag? {
+    let Tag.Compound(m) = stack else return none
+    if let value = m.find(String("components")) {
+        let Tag.Compound(components) = value else return none
+        if let found = components.find(String(key)) {
+            return some(found.copy())
+        }
+    }
+    return none
+}
+
+fn put_component(stack: Tag, key: str, value: Tag) -> Tag {
+    let Tag.Compound(m) = stack else return stack.copy()
+    var components = LinkedMap<String, Tag>()
+    if let existing = m.find(String("components")) {
+        if let Tag.Compound(map) = existing {
+            components = map.copy()
+        }
+    }
+    components.insert(String(key), value.copy())
+    var out = m.copy()
+    out.insert(String("components"), Tag.Compound(components))
+    return Tag.Compound(out)
+}
+
+fn with_damage(stack: Tag, damage: i64) -> Tag {
+    return put_component(stack, "minecraft:damage", Tag.Int(i32.wrap(damage)))
+}
+
+fn with_lore(stack: Tag, texts: List<String>) -> Tag {
+    var lines = List<Tag>()
+    for text in texts {
+        var line = LinkedMap<String, Tag>()
+        line.insert(String("text"), Tag.String(text.copy()))
+        lines.push(Tag.Compound(line))
+    }
+    return put_component(stack, "minecraft:lore", Tag.List(lines))
+}
+
+fn with_custom(stack: Tag, key: str, value: Tag) -> Tag {
+    var custom = LinkedMap<String, Tag>()
+    if let existing = component(stack, "minecraft:custom_data") {
+        if let Tag.Compound(map) = existing {
+            custom = map.copy()
+        }
+    }
+    custom.insert(String(key), value.copy())
+    return put_component(stack.copy(), "minecraft:custom_data", Tag.Compound(custom))
+}
+
+fn custom_data(stack: Tag) -> LinkedMap<String, Tag> {
+    if let value = component(stack, "minecraft:custom_data") {
+        if let Tag.Compound(map) = value {
+            return map
+        }
+    }
+    return LinkedMap<String, Tag>()
+}
+
+fn lore_texts(stack: Tag) -> List<String> {
+    var out = List<String>()
+    if let value = component(stack, "minecraft:lore") {
+        if let Tag.List(lines) = value {
+            for line in lines {
+                if let Tag.Compound(m) = line {
+                    if let text = m.find(String("text")) {
+                        if let Tag.String(s) = text {
+                            out.push(s.copy())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn has_record(stack: Tag) -> bool {
+    return match read_record(stack) {
+        some(_) => true,
+        none => false,
+    }
+}
+
+fn rec_of(stack: Tag) -> Record {
+    return read_record(stack) ?? Record {}
+}
+
+@test
+fn classifies_item_kinds() {
+    assert(is_tool(String("minecraft:diamond_pickaxe")) and not is_weapon(String("minecraft:diamond_pickaxe")), "pickaxe is a tool only")
+    assert(is_tool(String("minecraft:iron_axe")) and is_weapon(String("minecraft:iron_axe")), "axe is tool and weapon")
+    assert(is_tool(String("minecraft:wooden_hoe")), "hoe")
+    assert(is_tool(String("minecraft:shears")), "shears")
+    assert(is_tool(String("minecraft:flint_and_steel")), "flint and steel")
+    assert(is_tool(String("minecraft:fishing_rod")), "fishing rod")
+    assert(is_tool(String("minecraft:shield")), "shield")
+    assert(is_tool(String("minecraft:brush")), "brush")
+    assert(is_weapon(String("minecraft:netherite_sword")) and not is_tool(String("minecraft:netherite_sword")), "sword is a weapon only")
+    assert(is_weapon(String("minecraft:bow")), "bow")
+    assert(is_weapon(String("minecraft:crossbow")), "crossbow")
+    assert(is_weapon(String("minecraft:trident")), "trident")
+    assert(is_weapon(String("minecraft:mace")), "mace")
+    assert(is_armour(String("minecraft:diamond_helmet")), "helmet")
+    assert(is_armour(String("minecraft:iron_chestplate")), "chestplate")
+    assert(is_armour(String("minecraft:chainmail_leggings")), "leggings")
+    assert(is_armour(String("minecraft:golden_boots")), "boots")
+    assert(is_armour(String("minecraft:elytra")), "elytra")
+    assert(not is_tool(String("minecraft:stick")) and not is_weapon(String("minecraft:stick")) and not is_armour(String("minecraft:stick")), "stick is untracked")
+    assert(not is_tool(String("mymod:magic_wand")) and not is_weapon(String("mymod:magic_wand")), "unknown modded item")
+    assert(item_id(plain("minecraft:diamond_sword")) == some(String("minecraft:diamond_sword")), "item id")
+}
+
+@test
+fn ranks_follow_thresholds() {
+    let rules = Rules {}
+    assert(rank_name(0, rules) == "Fresh", "0")
+    assert(rank_name(24, rules) == "Fresh", "24")
+    assert(rank_name(25, rules) == "Whetted", "25")
+    assert(rank_name(99, rules) == "Whetted", "99")
+    assert(rank_name(100, rules) == "Honed", "100")
+    assert(rank_name(399, rules) == "Honed", "399")
+    assert(rank_name(400, rules) == "Tempered", "400")
+    assert(rank_name(1499, rules) == "Tempered", "1499")
+    assert(rank_name(1500, rules) == "Keen", "1500")
+    assert(rank_name(4999, rules) == "Keen", "4999")
+    assert(rank_name(5000, rules) == "Peerless", "5000")
+    assert(rank_name(999999, rules) == "Peerless", "large")
+    assert(next_threshold(0, rules) == some(25), "next from 0")
+    assert(next_threshold(25, rules) == some(100), "next from 25")
+    assert(next_threshold(5000, rules) == none, "no next after top")
+    var custom = Rules {}
+    custom.rank_thresholds = [5, 10, 20, 40, 80, 160]
+    assert(rank_name(4, custom) == "Fresh", "custom 4")
+    assert(rank_name(5, custom) == "Whetted", "custom 5")
+    assert(rank_name(10, custom) == "Honed", "custom 10")
+    assert(rank_name(160, custom) == "Peerless", "custom capped at Peerless")
+    assert(next_threshold(4, custom) == some(5), "custom next")
+}
+
+@test
+fn block_break_records_and_shows_tooltip() {
+    let rules = Rules {}
+    let stack = plain("minecraft:diamond_pickaxe")
+    let (updated, changed) = on_block_break(stack, rules)
+    assert(changed, "block break changes the tool")
+    let rec = rec_of(updated)
+    assert(rec.blocks == 1 and rec.wear == 0 and rec.kills == 0, "one block")
+    assert(lore_texts(updated) == [String("Whetstone: Fresh"), String("Blocks broken: 1")], "tooltip {lore_texts(updated)}")
+    let custom = custom_data(updated)
+    assert(custom.contains(String("whetstone")), "record in custom_data")
+    assert(stack_damage(updated) == 0, "undamaged tool")
+    assert(not has_record(stack), "original stack untouched")
+}
+
+@test
+fn normal_items_are_left_alone() {
+    let rules = Rules {}
+    let stick = plain("minecraft:stick")
+    let (after_block, block_changed) = on_block_break(stick, rules)
+    assert(not block_changed and after_block == stick, "stick block break")
+    let (after_kill, kill_changed) = on_kill(stick, rules)
+    assert(not kill_changed and after_kill == stick, "stick kill")
+    let (after_dealt, dealt_changed) = on_damage_dealt(stick, 5.0f32, rules)
+    assert(not dealt_changed and after_dealt == stick, "stick dealt")
+    let (after_taken, taken_changed) = on_damage_taken(stick, 5.0f32, rules)
+    assert(not taken_changed and after_taken == stick, "stick taken")
+    let (after_settle, settle_changed) = on_settle(with_damage(stick, 3), rules)
+    assert(not settle_changed and after_settle == with_damage(stick, 3) and not has_record(after_settle), "stick settle")
+    let (cleared, cleared_changed) = clear_record(stick)
+    assert(not cleared_changed and cleared == stick, "stick reset")
+}
+
+@test
+fn wear_and_repairs_are_deltas() {
+    let rules = Rules {}
+    let stack = with_damage(plain("minecraft:iron_pickaxe"), 5)
+    let (one, c1) = on_block_break(stack, rules)
+    assert(c1, "first break")
+    var rec = rec_of(one)
+    assert(rec.blocks == 1 and rec.wear == 0 and rec.damage == 5, "first sight records no old wear")
+    let (two, c2) = on_block_break(with_damage(one, 8), rules)
+    assert(c2, "second break")
+    rec = rec_of(two)
+    assert(rec.blocks == 2 and rec.wear == 3 and rec.damage == 8, "wear delta 3")
+    let (three, c3) = on_block_break(with_damage(two, 6), rules)
+    assert(c3, "third break")
+    rec = rec_of(three)
+    assert(rec.blocks == 3 and rec.wear == 3 and rec.repairs == 2 and rec.damage == 6, "repair delta 2")
+    let lines = lore_texts(three)
+    assert(lines == [String("Whetstone: Fresh"), String("Blocks broken: 3"), String("Durability lost: 3"), String("Repairs: 2")], "tooltip {lines}")
+}
+
+@test
+fn settle_catches_wear_and_repairs() {
+    let rules = Rules {}
+    let shovel = plain("minecraft:diamond_shovel")
+    let (broke, _) = on_block_break(shovel, rules)
+    let (settled, changed) = on_settle(with_damage(broke, 2), rules)
+    assert(changed, "settle changes the stack")
+    var rec = rec_of(settled)
+    assert(rec.blocks == 1 and rec.wear == 2 and rec.damage == 2, "wear after settle")
+    let (again, again_changed) = on_settle(settled, rules)
+    assert(not again_changed and again == settled, "no delta settles to no change")
+    let (repaired, repair_changed) = on_settle(with_damage(settled, 1), rules)
+    rec = rec_of(repaired)
+    assert(repair_changed and rec.repairs == 1 and rec.wear == 2, "repair after settle")
+    let bare = with_damage(plain("minecraft:diamond_shovel"), 4)
+    let (untouched, bare_changed) = on_settle(bare, rules)
+    assert(not bare_changed and untouched == bare and not has_record(untouched), "no record means no settle record")
+}
+
+@test
+fn wear_only_tracks_hidden_baseline() {
+    var rules = Rules {}
+    rules.count_blocks = false
+    rules.count_wear = true
+    let pick = with_damage(plain("minecraft:iron_pickaxe"), 1)
+    let (base, changed) = on_block_break(pick, rules)
+    assert(changed, "baseline record")
+    assert(has_record(base) and lore_texts(base).is_empty(), "hidden record has no lore")
+    var rec = rec_of(base)
+    assert(rec.blocks == 0 and rec.wear == 0 and rec.damage == 1, "baseline only")
+    let (worn, settled) = on_settle(with_damage(base, 3), rules)
+    assert(settled, "wear counted")
+    rec = rec_of(worn)
+    assert(rec.blocks == 0 and rec.wear == 2, "wear only")
+    assert(lore_texts(worn) == [String("Whetstone: Fresh"), String("Durability lost: 2")], "tooltip {lore_texts(worn)}")
+    var off = Rules {}
+    off.count_blocks = false
+    off.count_wear = false
+    off.count_repairs = false
+    let clean = plain("minecraft:iron_pickaxe")
+    let (same, any) = on_block_break(clean, off)
+    assert(not any and same == clean and not has_record(same), "all off leaves item alone")
+}
+
+@test
+fn toggles_control_what_counts() {
+    var rules = Rules {}
+    rules.count_blocks = false
+    let pick = plain("minecraft:diamond_pickaxe")
+    let (hidden, hidden_changed) = on_block_break(pick, rules)
+    assert(hidden_changed and lore_texts(hidden).is_empty(), "blocks off gives hidden wear baseline")
+    assert(rec_of(hidden).blocks == 0, "blocks not counted")
+
+    rules = Rules {}
+    rules.track_tools = false
+    let (tool, tool_changed) = on_block_break(pick, rules)
+    assert(not tool_changed and tool == pick, "tool tracking off")
+    let axe = plain("minecraft:diamond_axe")
+    let (weapon, weapon_changed) = on_kill(axe, rules)
+    assert(weapon_changed and rec_of(weapon).kills == 1, "axe still counts as a weapon")
+
+    rules = Rules {}
+    rules.count_kills = false
+    let (no_kills, no_kills_changed) = on_kill(plain("minecraft:stone_sword"), rules)
+    assert(no_kills_changed and rec_of(no_kills).kills == 0 and lore_texts(no_kills).is_empty(), "kills off keeps wear baseline")
+    rules.count_wear = false
+    rules.count_repairs = false
+    let fresh = plain("minecraft:stone_sword")
+    let (untouched, untouched_changed) = on_kill(fresh, rules)
+    assert(not untouched_changed and untouched == fresh, "nothing enabled leaves a fresh sword alone")
+
+    rules = Rules {}
+    rules.track_weapons = false
+    let off_sword = plain("minecraft:diamond_sword")
+    let (not_weapon, not_weapon_changed) = on_kill(off_sword, rules)
+    assert(not not_weapon_changed and not_weapon == off_sword, "weapon tracking off")
+    let (dealt, dealt_changed) = on_damage_dealt(plain("minecraft:diamond_sword"), 4.0f32, rules)
+    assert(not dealt_changed and rec_of(dealt).kills == 0, "weapon tracking off for damage")
+
+    rules = Rules {}
+    rules.track_armour = false
+    let off_chest = plain("minecraft:diamond_chestplate")
+    let (not_armour, not_armour_changed) = on_damage_taken(off_chest, 4.0f32, rules)
+    assert(not not_armour_changed and not_armour == off_chest, "armour tracking off")
+
+    rules = Rules {}
+    rules.count_wear = false
+    let (one, _) = on_block_break(plain("minecraft:iron_pickaxe"), rules)
+    let (two, _) = on_block_break(with_damage(one, 3), rules)
+    let rec = rec_of(two)
+    assert(rec.blocks == 2 and rec.wear == 0 and rec.damage == 3, "wear off updates baseline only")
+
+    rules = Rules {}
+    rules.count_repairs = false
+    let (first, _) = on_block_break(with_damage(plain("minecraft:iron_pickaxe"), 4), rules)
+    let (second, _) = on_block_break(with_damage(first, 1), rules)
+    let rec2 = rec_of(second)
+    assert(rec2.blocks == 2 and rec2.repairs == 0 and rec2.damage == 1, "repairs off updates baseline only")
+}
+
+@test
+fn kills_record_on_weapons() {
+    let rules = Rules {}
+    let sword = plain("minecraft:diamond_sword")
+    let (killed, changed) = on_kill(sword, rules)
+    assert(changed, "first kill")
+    var rec = rec_of(killed)
+    assert(rec.kills == 1 and rec.wear == 0 and rec.dealt == 0, "one kill")
+    let (again, again_changed) = on_kill(with_damage(killed, 1), rules)
+    assert(again_changed, "second kill")
+    rec = rec_of(again)
+    assert(rec.kills == 2 and rec.wear == 1 and rec.damage == 1, "wear with kills")
+    assert(lore_texts(again) == [String("Whetstone: Fresh"), String("Mobs killed: 2"), String("Durability lost: 1")], "tooltip {lore_texts(again)}")
+    let bow = plain("minecraft:bow")
+    let (shot_kill, bow_changed) = on_kill(bow, rules)
+    assert(bow_changed and rec_of(shot_kill).kills == 1, "bow kill")
+    let pick = plain("minecraft:diamond_pickaxe")
+    let (not_kill, pick_changed) = on_kill(pick, rules)
+    assert(not pick_changed and not_kill == pick, "pickaxe is not a weapon")
+    let (sword_dmg, _) = on_kill(plain("minecraft:diamond_sword"), rules)
+    assert(rec_of(sword_dmg).dealt == 0, "kill does not add dealt damage")
+}
+
+@test
+fn damage_dealt_counts_in_whole_points() {
+    let rules = Rules {}
+    let sword = plain("minecraft:iron_sword")
+    assert(damage_units(5.5f32) == 6 and damage_units(2.4f32) == 2 and damage_units(0.2f32) == 1 and damage_units(0.0f32) == 0 and damage_units(-3.0f32) == 0, "rounding")
+    let (hit1, c1) = on_damage_dealt(sword, 5.5f32, rules)
+    var rec = rec_of(hit1)
+    assert(c1 and rec.dealt == 6, "5.5 rounds to 6")
+    let (hit2, c2) = on_damage_dealt(hit1, 2.4f32, rules)
+    rec = rec_of(hit2)
+    assert(c2 and rec.dealt == 8, "2.4 rounds to 2")
+    let (hit3, c3) = on_damage_dealt(hit2, 0.2f32, rules)
+    rec = rec_of(hit3)
+    assert(c3 and rec.dealt == 9, "small hit counts one")
+    let (nothing, c4) = on_damage_dealt(hit3, 0.0f32, rules)
+    assert(not c4 and nothing == hit3, "zero damage ignored")
+    let pick = plain("minecraft:iron_pickaxe")
+    let (pick_after, pick_changed) = on_damage_dealt(pick, 4.0f32, rules)
+    assert(not pick_changed and pick_after == pick, "pickaxe does not record damage dealt")
+}
+
+@test
+fn damage_taken_counts_on_armour() {
+    let rules = Rules {}
+    let chest = plain("minecraft:diamond_chestplate")
+    let (hurt, changed) = on_damage_taken(chest, 3.7f32, rules)
+    assert(changed, "armour changes")
+    let rec = rec_of(hurt)
+    assert(rec.taken == 4, "3.7 rounds to 4")
+    assert(lore_texts(hurt) == [String("Whetstone: Fresh"), String("Damage taken: 4")], "tooltip {lore_texts(hurt)}")
+    let sword = plain("minecraft:diamond_sword")
+    let (not_armour, not_changed) = on_damage_taken(sword, 5.0f32, rules)
+    assert(not not_changed and not_armour == sword, "non armour ignored")
+    var rules2 = Rules {}
+    rules2.count_damage_taken = false
+    let (hidden, hidden_changed) = on_damage_taken(chest, 5.0f32, rules2)
+    assert(hidden_changed and rec_of(hidden).taken == 0 and lore_texts(hidden).is_empty(), "taken off keeps hidden wear baseline")
+}
+
+@test
+fn tooltip_styles_and_reports() {
+    var rules = Rules {}
+    let rec = Record { blocks: 10, wear: 2 }
+    let lines = tooltip_lines(rec, rules)
+    assert(lines.len() == 3, "three lines")
+    let (t0, c0) = lines[0]
+    assert(t0 == "Whetstone: Fresh" and c0 == "gold", "rank line")
+    let (t1, c1) = lines[1]
+    assert(t1 == "Blocks broken: 10" and c1 == "gray", "blocks line")
+    let (t2, c2) = lines[2]
+    assert(t2 == "Durability lost: 2" and c2 == "gray", "wear line")
+    assert(tooltip_lines(Record {}, rules).is_empty(), "empty record has no tooltip")
+    assert(tooltip_lines(Record { damage: 7 }, rules).is_empty(), "damage baseline alone has no tooltip")
+    rules.tooltip_style = String("compact")
+    let compact = tooltip_lines(rec, rules)
+    assert(compact.len() == 1, "compact is one line")
+    let (ct, cc) = compact[0]
+    assert(ct == "Whetstone: Fresh | blocks 10, wear 2" and cc == "gold", "compact text: {ct}")
+    assert(tooltip_lines(Record { blocks: 25 }, rules)[0].0 == "Whetstone: Whetted | blocks 25", "compact rank")
+    rules.tooltip_style = String("lines")
+    rules.count_blocks = false
+    let hidden_blocks = tooltip_lines(rec, rules)
+    assert(hidden_blocks.len() == 2 and hidden_blocks[0].0 == "Whetstone: Fresh" and hidden_blocks[1].0 == "Durability lost: 2", "disabled stat hidden")
+    let report = report_lines(rec, rules)
+    assert(report[0] == "Rank: Fresh (12 points, next rank at 25)", "report {report}")
+    assert(report[1] == "Mobs killed: 0" and report[4] == "Durability lost: 2", "report stats {report}")
+    let top = report_lines(Record { blocks: 5000 }, Rules {})
+    assert(top[0] == "Rank: Peerless (5000 points)", "report top {top}")
+    assert(point_total(Record { blocks: 1, kills: 2, dealt: 3, taken: 4, wear: 5, repairs: 6 }) == 21, "points sum")
+    assert(record_empty(Record {}) and not record_empty(Record { blocks: 1 }), "empty checks")
+}
+
+@test
+fn reset_strips_only_our_data() {
+    let rules = Rules {}
+    var stack = plain("minecraft:diamond_axe")
+    stack = with_lore(stack.copy(), ["Miner's friend", "Second line"])
+    stack = with_custom(stack, "other", Tag.Int(7))
+    let (work, _) = on_block_break(stack, rules)
+    assert(lore_texts(work) == [String("Miner's friend"), String("Second line"), String("Whetstone: Fresh"), String("Blocks broken: 1")], "lore order {lore_texts(work)}")
+    let custom = custom_data(work)
+    assert(custom.contains(String("other")) and custom.contains(String("whetstone")), "both custom keys")
+    let (cleared, changed) = clear_record(work)
+    assert(changed, "reset changes the stack")
+    assert(lore_texts(cleared) == [String("Miner's friend"), String("Second line")], "player lore kept {lore_texts(cleared)}")
+    let after = custom_data(cleared)
+    assert(after.contains(String("other")) and not after.contains(String("whetstone")), "other custom key kept")
+    assert(component(cleared, "minecraft:custom_data") != none, "custom data still present for other key")
+    assert(not has_record(cleared), "no record after reset")
+    let pick = plain("minecraft:iron_pickaxe")
+    let (broke, _) = on_block_break(pick, rules)
+    let (clean, _) = clear_record(broke)
+    assert(clean == pick and component(clean, "minecraft:custom_data") == none and component(clean, "minecraft:lore") == none, "reset removes our components")
+    let plain_item = plain("minecraft:stick")
+    let (same, same_changed) = clear_record(plain_item)
+    assert(not same_changed and same == plain_item, "reset on plain item")
+}
+
+@test
+fn records_tolerate_missing_and_old_fields() {
+    let tag = Tag.Compound(LinkedMap<String, Tag>())
+    let rec = read_record(tag) ?? Record {}
+    assert(record_empty(rec), "empty compound has no record fields")
+    var old = LinkedMap<String, Tag>()
+    old.insert(String("blocks"), Tag.Int(7))
+    old.insert(String("kills"), Tag.Short(2))
+    old.insert(String("wear"), Tag.Byte(1))
+    old.insert(String("damage"), Tag.Long(4))
+    var custom = LinkedMap<String, Tag>()
+    custom.insert(String("whetstone"), Tag.Compound(old))
+    let parsed = record_from_tag(custom["whetstone"].copy()) ?? Record {}
+    assert(parsed.blocks == 7 and parsed.kills == 2 and parsed.wear == 1 and parsed.damage == 4 and parsed.dealt == 0, "mixed numeric tags")
+    let short = read_record(plain("minecraft:diamond_sword"))
+    assert(short == none, "no record on a plain stack")
+}

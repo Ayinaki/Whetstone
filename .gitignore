@@ -1,0 +1,10 @@
+# Build output
+build/
+*.pdb
+*.lib
+*.exp
+*.h
+
+# Local tooling and scratch folders
+package/
+.scratch/
