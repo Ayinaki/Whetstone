@@ -62,10 +62,18 @@ Whetstone writes its lines into the item's `minecraft:lore` component. Other lor
 
 ## Install
 
-The ready-to-install bundle is at `dist/whetstone.calcite`. It contains the Windows x64 build.
+Ready-to-install bundles are in `dist/`:
+
+| File | Platform |
+| --- | --- |
+| `dist/whetstone.calcite` | Windows x64 |
+| `dist/whetstone-linux-x64.calcite` | Linux x86-64 |
+| `dist/whetstone-linux-arm64.calcite` | Linux ARM64 |
+
+The Linux builds need glibc 2.34 or later.
 
 1. Stop the server.
-2. Copy `dist/whetstone.calcite` into the server's `plugins` folder as `plugins/whetstone.calcite`. Do not unpack it.
+2. Copy the bundle for your platform into the server's `plugins` folder as `plugins/whetstone.calcite`. Do not unpack it.
 3. If `require-trusted-plugins=true` is set in `calcite.properties`, add `whetstone` to `trusted-plugins`.
 4. Start the server. Whetstone writes its config to `plugins/whetstone/config.toml`.
 5. In game, hold a tool, weapon or piece of armour and run `/whetstone inspect`.
@@ -154,6 +162,8 @@ calcite --pack-plugin package
 
 `--pack-plugin` writes `package.calcite` beside the folder. Copy it to `dist/whetstone.calcite` for a release.
 
+The Linux bundles use the flags Calcite's `publish-plugin.yml` uses: `--release --plugin --plugin-interrupt --safe-only`, plus `--cpu x86-64-v2` for Linux x86-64. Pack each library as `package/native/linux-x64.so` or `package/native/linux-arm64.so`.
+
 ## Files
 
 - `plugin.toml`: plugin manifest and store listing data.
@@ -165,6 +175,8 @@ calcite --pack-plugin package
 - `tests/run_host_test.sh`: runs the integration test in a scratch copy.
 - `assets/description.md`: store description used by the bundle.
 - `dist/whetstone.calcite`: packaged Windows x64 bundle.
+- `dist/whetstone-linux-x64.calcite`: packaged Linux x86-64 bundle.
+- `dist/whetstone-linux-arm64.calcite`: packaged Linux ARM64 bundle.
 
 ## License
 
