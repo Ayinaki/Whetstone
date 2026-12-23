@@ -36,7 +36,7 @@ printf '[package]\nname = "hosttest"\nversion = "0.1.0"\n\n[c]\nsources = ["src/
 cp "$REPO/plugin.toml" "$WORK/plugins/whetstone.toml"
 cp "$WORK/plugins/whetstone.dll" "$WORK/plugins2/whetstone.dll"
 cp "$REPO/plugin.toml" "$WORK/plugins2/whetstone.toml"
-printf 'tooltip_style = "compact"\ncount_blocks = false\nrank_thresholds = [1, 5, 10, 20, 40]\n' > "$WORK/plugins2/whetstone/config.toml"
+printf 'tooltip_style = "compact"\ncount_blocks_mined = false\ncount_mob_kills = true\n' > "$WORK/plugins2/whetstone/config.toml"
 mkdir -p "$WORK/src/test"
 cp "$REPO/tests/whetstone_host_test.calx" "$WORK/src/test/whetstone_host_test.calx"
 

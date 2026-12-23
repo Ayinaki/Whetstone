@@ -1,4 +1,4 @@
-// Pure record, rank and tooltip logic for Whetstone. No host calls live here, so the
+// Pure record, stat and tooltip logic for Whetstone. No host calls live here, so the
 // whole file can be tested with `calx test` without a server.
 module whetstone.core
 
@@ -8,39 +8,50 @@ pub const RECORD_KEY: str = "whetstone"
 
 const COMPONENT_LORE: str = "minecraft:lore"
 const COMPONENT_DATA: str = "minecraft:custom_data"
-const COMPONENT_DAMAGE: str = "minecraft:damage"
 
 /// The settings that decide what counts and how the tooltip reads.
 pub struct Rules {
-    pub count_blocks: bool = true
-    pub count_kills: bool = true
-    pub count_damage_dealt: bool = true
+    pub count_arrows_shot: bool = true
+    pub count_blocks_mined: bool = true
+    pub count_critical_strikes: bool = true
+    pub count_crops_harvested: bool = true
+    pub count_damage_done: bool = true
     pub count_damage_taken: bool = true
-    pub count_wear: bool = true
-    pub count_repairs: bool = true
-    pub track_tools: bool = true
-    pub track_weapons: bool = true
-    pub track_armour: bool = true
-    pub rank_thresholds: List<i64> = [25, 100, 400, 1500, 5000]
+    pub count_boss_kills: bool = true
+    pub count_fish_caught: bool = true
+    pub count_flight_time: bool = true
+    pub count_logs_stripped: bool = true
+    pub count_mob_kills: bool = true
+    pub count_player_kills: bool = true
+    pub count_sheep_sheared: bool = true
+    pub count_trident_thrown: bool = true
     pub tooltip_style: String = "lines"
 }
 
-/// The lifetime record stored on one item.
+/// The lifetime totals stored on one item.
 pub struct Record {
+    pub arrows: i64 = 0
     pub blocks: i64 = 0
-    pub kills: i64 = 0
+    pub crits: i64 = 0
+    pub crops: i64 = 0
     pub dealt: i64 = 0
     pub taken: i64 = 0
-    pub wear: i64 = 0
-    pub repairs: i64 = 0
-    /// The damage component value last seen on the stack.
-    pub damage: i64 = 0
+    pub bosses: i64 = 0
+    pub fish: i64 = 0
+    /// Flight time in milliseconds.
+    pub flight: i64 = 0
+    pub logs: i64 = 0
+    pub kills: i64 = 0
+    pub players: i64 = 0
+    pub sheep: i64 = 0
+    pub tridents: i64 = 0
 }
 
 struct Stat {
     label: String
     short: String
     value: i64
+    flight: bool = false
 }
 
 /// The item path without its namespace.
@@ -51,26 +62,68 @@ pub fn path_of(id: String) -> String {
     return id.copy()
 }
 
-pub fn is_tool(id: String) -> bool {
+pub fn is_axe(id: String) -> bool {
     let path = path_of(id)
-    if path.ends_with("_pickaxe") or path.ends_with("_shovel") or path.ends_with("_hoe") or path.ends_with("_axe") {
-        return true
-    }
-    return path == "shears" or path == "flint_and_steel" or path == "fishing_rod" or path == "shield" or path == "brush"
+    return path.ends_with("_axe")
 }
 
+pub fn is_hoe(id: String) -> bool {
+    return path_of(id).ends_with("_hoe")
+}
+
+pub fn is_pickaxe(id: String) -> bool {
+    return path_of(id).ends_with("_pickaxe")
+}
+
+pub fn is_shovel(id: String) -> bool {
+    return path_of(id).ends_with("_shovel")
+}
+
+pub fn is_shears(id: String) -> bool {
+    return path_of(id) == "shears"
+}
+
+/// Axes, hoes, pickaxes, shears and shovels.
+pub fn is_mine_tool(id: String) -> bool {
+    return is_axe(id) or is_hoe(id) or is_pickaxe(id) or is_shovel(id) or is_shears(id)
+}
+
+pub fn is_trident(id: String) -> bool {
+    return path_of(id) == "trident"
+}
+
+pub fn is_elytra(id: String) -> bool {
+    return path_of(id) == "elytra"
+}
+
+pub fn is_shield(id: String) -> bool {
+    return path_of(id) == "shield"
+}
+
+pub fn is_fishing_rod(id: String) -> bool {
+    return path_of(id) == "fishing_rod"
+}
+
+pub fn is_bow_or_crossbow(id: String) -> bool {
+    let path = path_of(id)
+    return path == "bow" or path == "crossbow"
+}
+
+/// Axes, maces, spears, swords and tridents.
+pub fn is_critical_weapon(id: String) -> bool {
+    let path = path_of(id)
+    if path.ends_with("_sword") or path.ends_with("_spear") or path.ends_with("_axe") {
+        return true
+    }
+    return path == "mace" or path == "trident"
+}
+
+/// Weapons for kills and damage: axes, bows, crossbows, maces, spears, swords and tridents.
 pub fn is_weapon(id: String) -> bool {
-    let path = path_of(id)
-    // An axe is a weapon, a pickaxe is not, even though both names end in "axe".
-    if path.ends_with("_pickaxe") {
-        return false
-    }
-    if path.ends_with("_sword") or path.ends_with("_axe") {
-        return true
-    }
-    return path == "bow" or path == "crossbow" or path == "trident" or path == "mace"
+    return is_critical_weapon(id) or is_bow_or_crossbow(id)
 }
 
+/// Worn armour only. Shields are handled with `is_damage_taken_item`.
 pub fn is_armour(id: String) -> bool {
     let path = path_of(id)
     if path.ends_with("_helmet") or path.ends_with("_chestplate") or path.ends_with("_leggings") or path.ends_with("_boots") {
@@ -79,74 +132,79 @@ pub fn is_armour(id: String) -> bool {
     return path == "elytra"
 }
 
-/// Whether the config tracks this item at all.
-pub fn tracked_kind(id: String, rules: Rules) -> bool {
-    if rules.track_tools and is_tool(id) {
-        return true
-    }
-    if rules.track_weapons and is_weapon(id) {
-        return true
-    }
-    if rules.track_armour and is_armour(id) {
-        return true
-    }
-    return false
+/// Armour and shields take the Damage taken stat.
+pub fn is_damage_taken_item(id: String) -> bool {
+    return is_armour(id) or is_shield(id)
 }
 
-/// Every counter contributes to the lifetime total, whichever toggles are on now.
-pub fn point_total(rec: Record) -> i64 {
-    return rec.blocks + rec.kills + rec.dealt + rec.taken + rec.wear + rec.repairs
+/// The four bosses in the ToolStats table.
+pub fn is_boss(id: String) -> bool {
+    let path = path_of(id)
+    return path == "ender_dragon" or path == "wither" or path == "elder_guardian" or path == "warden"
 }
 
-pub fn record_empty(rec: Record) -> bool {
-    return point_total(rec) == 0
+pub fn is_sheep(id: String) -> bool {
+    return path_of(id) == "sheep"
 }
 
-/// Damage amounts arrive as health points. Count each hit in whole points, at least one.
-pub fn damage_units(amount: f32) -> i64 {
-    if amount <= 0.0f32 {
-        return 0
+/// The block path from a block state name such as `minecraft:wheat[age=7]`.
+pub fn state_block_id(state_text: String) -> String {
+    if let open = state_text.find("[") {
+        return path_of(state_text[0..open].copy())
     }
-    var units = i64.saturate(amount + 0.5f32)
-    if units < 1 {
-        units = 1
-    }
-    return units
+    return path_of(state_text.copy())
 }
 
-pub fn rank_name(points: i64, rules: Rules) -> String {
-    var reached: i64 = 0
-    for threshold in rules.rank_thresholds {
-        if threshold > 0 and points >= threshold {
-            reached += 1
+fn state_age(state_text: String) -> i64? {
+    let open = state_text.find("[") else return none
+    let rest = state_text[open + 1..].copy()
+    let close = rest.find("]") ?? rest.len()
+    let body = rest[0..close].copy()
+    for part in body.split(",") {
+        if part.starts_with("age=") {
+            let value = part[4..].copy()
+            return i64.parse(value)
         }
     }
-    return match reached {
-        0 => String("Fresh"),
-        1 => String("Whetted"),
-        2 => String("Honed"),
-        3 => String("Tempered"),
-        4 => String("Keen"),
-        _ => String("Peerless"),
-    }
+    return none
 }
 
-/// The next rank threshold above `points`, if there is one.
-pub fn next_threshold(points: i64, rules: Rules) -> i64? {
-    var next: i64? = none
-    for threshold in rules.rank_thresholds {
-        if threshold <= 0 or threshold <= points {
-            continue
-        }
-        if let current = next {
-            if threshold < current {
-                next = some(threshold)
-            }
-        } else {
-            next = some(threshold)
-        }
+fn crop_max_age(id: String) -> i64? {
+    if id == "wheat" or id == "carrots" or id == "potatoes" {
+        return some(7)
     }
-    return next
+    if id == "beetroots" or id == "nether_wart" or id == "sweet_berry_bush" {
+        return some(3)
+    }
+    if id == "cocoa" or id == "torchflower_crop" {
+        return some(2)
+    }
+    if id == "pitcher_crop" {
+        return some(4)
+    }
+    return none
+}
+
+pub fn is_crop_block(state_text: String) -> bool {
+    return crop_max_age(state_block_id(state_text)) != none
+}
+
+pub fn is_mature_crop(state_text: String) -> bool {
+    let max = crop_max_age(state_block_id(state_text.copy())) else return false
+    let age = state_age(state_text) else return false
+    return age >= max
+}
+
+/// Whether the block state is an unstripped log, wood, stem, hyphae or bamboo block.
+pub fn is_strippable_log(state_text: String) -> bool {
+    let id = state_block_id(state_text)
+    if id.starts_with("stripped_") {
+        return false
+    }
+    if id == "bamboo_block" {
+        return true
+    }
+    return id.ends_with("_log") or id.ends_with("_wood") or id.ends_with("_stem") or id.ends_with("_hyphae")
 }
 
 fn int_tag(tag: Tag) -> i64? {
@@ -157,6 +215,34 @@ fn int_tag(tag: Tag) -> i64? {
         Tag.Byte(n) => some(i64(n)),
         _ => none,
     }
+}
+
+fn tag_truthy(tag: Tag) -> bool {
+    let n = int_tag(tag) else return false
+    return n != 0
+}
+
+/// Whether a sheep's saved data says it is an adult with its wool still on.
+pub fn sheep_shearable(nbt: Tag) -> bool {
+    let Tag.Compound(m) = nbt else return false
+    if let value = m.find(String("Sheared")) {
+        if tag_truthy(value.copy()) {
+            return false
+        }
+    }
+    if let value = m.find(String("IsBaby")) {
+        if tag_truthy(value.copy()) {
+            return false
+        }
+    }
+    if let value = m.find(String("Age")) {
+        if let age = int_tag(value.copy()) {
+            if age < 0 {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 fn field_int(m: LinkedMap<String, Tag>, key: str, fallback: i64) -> i64 {
@@ -171,24 +257,37 @@ fn field_int(m: LinkedMap<String, Tag>, key: str, fallback: i64) -> i64 {
 pub fn record_from_tag(tag: Tag) -> Record? {
     let Tag.Compound(m) = tag else return none
     return some(Record {
+        arrows: field_int(m.copy(), "arrows", 0),
         blocks: field_int(m.copy(), "blocks", 0),
-        kills: field_int(m.copy(), "kills", 0),
+        crits: field_int(m.copy(), "crits", 0),
+        crops: field_int(m.copy(), "crops", 0),
         dealt: field_int(m.copy(), "dealt", 0),
         taken: field_int(m.copy(), "taken", 0),
-        wear: field_int(m.copy(), "wear", 0),
-        repairs: field_int(m.copy(), "repairs", 0),
-        damage: field_int(m.copy(), "damage", 0),
+        bosses: field_int(m.copy(), "bosses", 0),
+        fish: field_int(m.copy(), "fish", 0),
+        flight: field_int(m.copy(), "flight", 0),
+        logs: field_int(m.copy(), "logs", 0),
+        kills: field_int(m.copy(), "kills", 0),
+        players: field_int(m.copy(), "players", 0),
+        sheep: field_int(m.copy(), "sheep", 0),
+        tridents: field_int(m.copy(), "tridents", 0),
     })
 }
 
 pub fn record_to_tag(rec: Record) -> Tag {
     var m = LinkedMap<String, Tag>()
-    m.insert(String("v"), Tag.Int(1))
+    m.insert(String("v"), Tag.Int(2))
+    if rec.arrows != 0 {
+        m.insert(String("arrows"), Tag.Long(rec.arrows))
+    }
     if rec.blocks != 0 {
         m.insert(String("blocks"), Tag.Long(rec.blocks))
     }
-    if rec.kills != 0 {
-        m.insert(String("kills"), Tag.Long(rec.kills))
+    if rec.crits != 0 {
+        m.insert(String("crits"), Tag.Long(rec.crits))
+    }
+    if rec.crops != 0 {
+        m.insert(String("crops"), Tag.Long(rec.crops))
     }
     if rec.dealt != 0 {
         m.insert(String("dealt"), Tag.Long(rec.dealt))
@@ -196,14 +295,29 @@ pub fn record_to_tag(rec: Record) -> Tag {
     if rec.taken != 0 {
         m.insert(String("taken"), Tag.Long(rec.taken))
     }
-    if rec.wear != 0 {
-        m.insert(String("wear"), Tag.Long(rec.wear))
+    if rec.bosses != 0 {
+        m.insert(String("bosses"), Tag.Long(rec.bosses))
     }
-    if rec.repairs != 0 {
-        m.insert(String("repairs"), Tag.Long(rec.repairs))
+    if rec.fish != 0 {
+        m.insert(String("fish"), Tag.Long(rec.fish))
     }
-    if rec.damage != 0 {
-        m.insert(String("damage"), Tag.Long(rec.damage))
+    if rec.flight != 0 {
+        m.insert(String("flight"), Tag.Long(rec.flight))
+    }
+    if rec.logs != 0 {
+        m.insert(String("logs"), Tag.Long(rec.logs))
+    }
+    if rec.kills != 0 {
+        m.insert(String("kills"), Tag.Long(rec.kills))
+    }
+    if rec.players != 0 {
+        m.insert(String("players"), Tag.Long(rec.players))
+    }
+    if rec.sheep != 0 {
+        m.insert(String("sheep"), Tag.Long(rec.sheep))
+    }
+    if rec.tridents != 0 {
+        m.insert(String("tridents"), Tag.Long(rec.tridents))
     }
     return Tag.Compound(m)
 }
@@ -246,38 +360,112 @@ pub fn read_record(stack: Tag) -> Record? {
     return none
 }
 
-pub fn stack_damage(stack: Tag) -> i64 {
-    let Tag.Compound(m) = stack else return 0
-    let components = components_of(m.copy())
-    if let value = components.find(String(COMPONENT_DAMAGE)) {
-        if let n = int_tag(value) {
-            if n > 0 {
-                return n
-            }
-        }
+pub fn record_empty(rec: Record) -> bool {
+    return rec.arrows == 0 and rec.blocks == 0 and rec.crits == 0 and rec.crops == 0 and
+        rec.dealt == 0 and rec.taken == 0 and rec.bosses == 0 and rec.fish == 0 and
+        rec.flight == 0 and rec.logs == 0 and rec.kills == 0 and rec.players == 0 and
+        rec.sheep == 0 and rec.tridents == 0
+}
+
+/// Damage amounts arrive as health units. Count each hit in whole units, at least one.
+pub fn damage_units(amount: f32) -> i64 {
+    if amount <= 0.0f32 {
+        return 0
     }
-    return 0
+    var units = i64.saturate(amount + 0.5f32)
+    if units < 1 {
+        units = 1
+    }
+    return units
+}
+
+/// Formats milliseconds as days, hours, minutes and seconds, such as `1m 5s`.
+pub fn format_flight(ms: i64) -> String {
+    if ms <= 0 {
+        return String("0s")
+    }
+    var total = ms / 1000
+    let days = total / 86400
+    total = total % 86400
+    let hours = total / 3600
+    total = total % 3600
+    let minutes = total / 60
+    let seconds = total % 60
+    var out = String()
+    if days > 0 {
+        out.push_str("{days}d")
+    }
+    if hours > 0 {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str("{hours}h")
+    }
+    if minutes > 0 {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str("{minutes}m")
+    }
+    if seconds > 0 or out.is_empty() {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str("{seconds}s")
+    }
+    return out
+}
+
+fn display_value(st: Stat) -> String {
+    if st.flight {
+        return format_flight(st.value)
+    }
+    return "{st.value}"
 }
 
 fn enabled_stats(rec: Record, rules: Rules) -> List<Stat> {
     var out = List<Stat>()
-    if rules.count_blocks {
-        out.push(Stat { label: String("Blocks broken"), short: String("blocks"), value: rec.blocks })
+    if rules.count_arrows_shot {
+        out.push(Stat { label: String("Arrows shot"), short: String("arrows shot"), value: rec.arrows })
     }
-    if rules.count_kills {
-        out.push(Stat { label: String("Mobs killed"), short: String("kills"), value: rec.kills })
+    if rules.count_blocks_mined {
+        out.push(Stat { label: String("Blocks mined"), short: String("blocks mined"), value: rec.blocks })
     }
-    if rules.count_damage_dealt {
-        out.push(Stat { label: String("Damage dealt"), short: String("dealt"), value: rec.dealt })
+    if rules.count_critical_strikes {
+        out.push(Stat { label: String("Critical strikes"), short: String("critical strikes"), value: rec.crits })
+    }
+    if rules.count_crops_harvested {
+        out.push(Stat { label: String("Crops harvested"), short: String("crops harvested"), value: rec.crops })
+    }
+    if rules.count_damage_done {
+        out.push(Stat { label: String("Damage done"), short: String("damage done"), value: rec.dealt })
     }
     if rules.count_damage_taken {
-        out.push(Stat { label: String("Damage taken"), short: String("taken"), value: rec.taken })
+        out.push(Stat { label: String("Damage taken"), short: String("damage taken"), value: rec.taken })
     }
-    if rules.count_wear {
-        out.push(Stat { label: String("Durability lost"), short: String("wear"), value: rec.wear })
+    if rules.count_boss_kills {
+        out.push(Stat { label: String("Boss kills"), short: String("boss kills"), value: rec.bosses })
     }
-    if rules.count_repairs {
-        out.push(Stat { label: String("Repairs"), short: String("repairs"), value: rec.repairs })
+    if rules.count_fish_caught {
+        out.push(Stat { label: String("Fish caught"), short: String("fish caught"), value: rec.fish })
+    }
+    if rules.count_flight_time {
+        out.push(Stat { label: String("Flight time"), short: String("flight time"), value: rec.flight, flight: true })
+    }
+    if rules.count_logs_stripped {
+        out.push(Stat { label: String("Logs stripped"), short: String("logs stripped"), value: rec.logs })
+    }
+    if rules.count_mob_kills {
+        out.push(Stat { label: String("Mob kills"), short: String("mob kills"), value: rec.kills })
+    }
+    if rules.count_player_kills {
+        out.push(Stat { label: String("Player kills"), short: String("player kills"), value: rec.players })
+    }
+    if rules.count_sheep_sheared {
+        out.push(Stat { label: String("Sheep sheared"), short: String("sheep sheared"), value: rec.sheep })
+    }
+    if rules.count_trident_thrown {
+        out.push(Stat { label: String("Trident thrown"), short: String("trident thrown"), value: rec.tridents })
     }
     return out
 }
@@ -285,16 +473,14 @@ fn enabled_stats(rec: Record, rules: Rules) -> List<Stat> {
 /// The tooltip as (text, colour) pairs. An empty list means the item looks normal.
 pub fn tooltip_lines(rec: Record, rules: Rules) -> List<(String, String)> {
     var lines = List<(String, String)>()
-    let points = point_total(rec)
-    if points == 0 {
-        return lines
-    }
-    let rank = rank_name(points, rules)
     var stats = List<Stat>()
     for st in enabled_stats(rec, rules) {
         if st.value > 0 {
             stats.push(st.copy())
         }
+    }
+    if stats.is_empty() {
+        return lines
     }
     if rules.tooltip_style == "compact" {
         var summary = String()
@@ -302,19 +488,13 @@ pub fn tooltip_lines(rec: Record, rules: Rules) -> List<(String, String)> {
             if not summary.is_empty() {
                 summary.push_str(", ")
             }
-            summary.push_str("{st.short} {st.value}")
+            summary.push_str("{st.short} {display_value(st.copy())}")
         }
-        if summary.is_empty() {
-            lines.push(("Whetstone: {rank}", String("gold")))
-        } else {
-            lines.push(("Whetstone: {rank} | {summary}", String("gold")))
-        }
+        lines.push(("Whetstone: {summary}", String("gold")))
         return lines
     }
-    lines.push(("Whetstone: {rank}", String("gold")))
     for st in stats {
-        let label = "{st.label}: {st.value}"
-        lines.push((label, String("gray")))
+        lines.push(("{st.label}: {display_value(st.copy())}", String("gray")))
     }
     return lines
 }
@@ -322,30 +502,40 @@ pub fn tooltip_lines(rec: Record, rules: Rules) -> List<(String, String)> {
 /// Lines for `/whetstone inspect`, including zero values for enabled stats.
 pub fn report_lines(rec: Record, rules: Rules) -> List<String> {
     var out = List<String>()
-    let points = point_total(rec)
-    let rank = rank_name(points, rules)
-    if let next = next_threshold(points, rules) {
-        out.push("Rank: {rank} ({points} points, next rank at {next})")
-    } else {
-        out.push("Rank: {rank} ({points} points)")
-    }
     for st in enabled_stats(rec, rules) {
-        out.push("{st.label}: {st.value}")
+        out.push("{st.label}: {display_value(st.copy())}")
     }
     return out
+}
+
+fn is_our_text(text: String) -> bool {
+    return text.starts_with("Whetstone: ") or
+        text.starts_with("Arrows shot: ") or
+        text.starts_with("Blocks mined: ") or
+        text.starts_with("Critical strikes: ") or
+        text.starts_with("Crops harvested: ") or
+        text.starts_with("Damage done: ") or
+        text.starts_with("Damage taken: ") or
+        text.starts_with("Boss kills: ") or
+        text.starts_with("Fish caught: ") or
+        text.starts_with("Flight time: ") or
+        text.starts_with("Logs stripped: ") or
+        text.starts_with("Mob kills: ") or
+        text.starts_with("Player kills: ") or
+        text.starts_with("Sheep sheared: ") or
+        text.starts_with("Trident thrown: ") or
+        text.starts_with("Blocks broken: ") or
+        text.starts_with("Mobs killed: ") or
+        text.starts_with("Damage dealt: ") or
+        text.starts_with("Durability lost: ") or
+        text.starts_with("Repairs: ")
 }
 
 fn is_our_line(line: Tag) -> bool {
     let Tag.Compound(m) = line else return false
     if let value = m.find(String("text")) {
         if let Tag.String(text) = value {
-            return text.starts_with("Whetstone: ") or
-                text.starts_with("Blocks broken: ") or
-                text.starts_with("Mobs killed: ") or
-                text.starts_with("Damage dealt: ") or
-                text.starts_with("Damage taken: ") or
-                text.starts_with("Durability lost: ") or
-                text.starts_with("Repairs: ")
+            return is_our_text(text.copy())
         }
     }
     return false
@@ -401,21 +591,6 @@ fn build_stack(stack: Tag, rec: Record?, rules: Rules) -> Tag {
     return Tag.Compound(out)
 }
 
-fn reconciled(rec: Record, damage: i64, rules: Rules) -> Record {
-    var out = rec
-    if damage > rec.damage {
-        if rules.count_wear {
-            out.wear += damage - rec.damage
-        }
-    } else if damage < rec.damage {
-        if rules.count_repairs {
-            out.repairs += rec.damage - damage
-        }
-    }
-    out.damage = damage
-    return out
-}
-
 fn finish(stack: Tag, rec: Record, rules: Rules) -> (Tag, bool) {
     let updated = build_stack(stack, some(rec), rules)
     let changed = updated != stack
@@ -426,53 +601,69 @@ fn unchanged(stack: Tag) -> (Tag, bool) {
     return (stack.copy(), false)
 }
 
-/// A block broke with the stack in hand. The damage recorded is the value before this break's wear.
-pub fn on_block_break(stack: Tag, rules: Rules) -> (Tag, bool) {
+fn record_of(stack: Tag) -> Record {
+    return read_record(stack) ?? Record {}
+}
+
+/// A block broke with the stack in hand. A hoe harvests mature crops, and mines blocks
+/// from anything else. Other mine tools count the block as mined.
+pub fn on_block_break(stack: Tag, state_text: String, rules: Rules) -> (Tag, bool) {
     let id = item_id(stack) else return unchanged(stack)
-    if not (rules.track_tools and is_tool(id)) {
+    if not is_mine_tool(id) {
         return unchanged(stack)
     }
-    let damage = stack_damage(stack)
-    var had = false
-    var rec = Record { damage: damage }
-    if let old = read_record(stack) {
-        had = true
-        rec = old
-    }
-    rec = reconciled(rec, damage, rules)
-    var counted = false
-    if rules.count_blocks {
+    var rec = record_of(stack)
+    if is_hoe(id) {
+        if is_crop_block(state_text.copy()) {
+            if not is_mature_crop(state_text) or not rules.count_crops_harvested {
+                return unchanged(stack)
+            }
+            rec.crops += 1
+        } else {
+            if not rules.count_blocks_mined {
+                return unchanged(stack)
+            }
+            rec.blocks += 1
+        }
+    } else {
+        if not rules.count_blocks_mined {
+            return unchanged(stack)
+        }
         rec.blocks += 1
-        counted = true
     }
-    if not had and not counted and not (rules.count_wear or rules.count_repairs) {
+    return finish(stack, rec, rules)
+}
+
+/// A mob died to the stack. Boss kills are also mob kills, and only count when `boss` is true.
+pub fn on_kill(stack: Tag, rules: Rules, boss: bool) -> (Tag, bool) {
+    let id = item_id(stack) else return unchanged(stack)
+    if not is_weapon(id) {
+        return unchanged(stack)
+    }
+    var rec = record_of(stack)
+    var touched = false
+    if rules.count_mob_kills {
+        rec.kills += 1
+        touched = true
+    }
+    if boss and rules.count_boss_kills {
+        rec.bosses += 1
+        touched = true
+    }
+    if not touched {
         return unchanged(stack)
     }
     return finish(stack, rec, rules)
 }
 
-/// A mob died to the stack. The snapshot's damage already includes the killing blow's wear.
-pub fn on_kill(stack: Tag, rules: Rules) -> (Tag, bool) {
+/// A player was killed with the stack in hand.
+pub fn on_player_kill(stack: Tag, rules: Rules) -> (Tag, bool) {
     let id = item_id(stack) else return unchanged(stack)
-    if not (rules.track_weapons and is_weapon(id)) {
+    if not is_weapon(id) or not rules.count_player_kills {
         return unchanged(stack)
     }
-    let damage = stack_damage(stack)
-    var had = false
-    var rec = Record { damage: damage }
-    if let old = read_record(stack) {
-        had = true
-        rec = old
-    }
-    rec = reconciled(rec, damage, rules)
-    var counted = false
-    if rules.count_kills {
-        rec.kills += 1
-        counted = true
-    }
-    if not had and not counted and not (rules.count_wear or rules.count_repairs) {
-        return unchanged(stack)
-    }
+    var rec = record_of(stack)
+    rec.players += 1
     return finish(stack, rec, rules)
 }
 
@@ -483,73 +674,107 @@ pub fn on_damage_dealt(stack: Tag, amount: f32, rules: Rules) -> (Tag, bool) {
         return unchanged(stack)
     }
     let id = item_id(stack) else return unchanged(stack)
-    if not (rules.track_weapons and is_weapon(id)) {
+    if not is_weapon(id) or not rules.count_damage_done {
         return unchanged(stack)
     }
-    let damage = stack_damage(stack)
-    var had = false
-    var rec = Record { damage: damage }
-    if let old = read_record(stack) {
-        had = true
-        rec = old
-    }
-    rec = reconciled(rec, damage, rules)
-    var counted = false
-    if rules.count_damage_dealt {
-        rec.dealt += units
-        counted = true
-    }
-    if not had and not counted and not (rules.count_wear or rules.count_repairs) {
-        return unchanged(stack)
-    }
+    var rec = record_of(stack)
+    rec.dealt += units
     return finish(stack, rec, rules)
 }
 
-/// Worn armour took damage.
+/// Worn armour or a held shield took damage.
 pub fn on_damage_taken(stack: Tag, amount: f32, rules: Rules) -> (Tag, bool) {
     let units = damage_units(amount)
     if units <= 0 {
         return unchanged(stack)
     }
     let id = item_id(stack) else return unchanged(stack)
-    if not (rules.track_armour and is_armour(id)) {
+    if not is_damage_taken_item(id) or not rules.count_damage_taken {
         return unchanged(stack)
     }
-    let damage = stack_damage(stack)
-    var had = false
-    var rec = Record { damage: damage }
-    if let old = read_record(stack) {
-        had = true
-        rec = old
-    }
-    rec = reconciled(rec, damage, rules)
-    var counted = false
-    if rules.count_damage_taken {
-        rec.taken += units
-        counted = true
-    }
-    if not had and not counted and not (rules.count_wear or rules.count_repairs) {
-        return unchanged(stack)
-    }
+    var rec = record_of(stack)
+    rec.taken += units
     return finish(stack, rec, rules)
 }
 
-/// Catches up with wear or repairs that happened after the last count event.
-pub fn on_settle(stack: Tag, rules: Rules) -> (Tag, bool) {
+/// A melee weapon in hand landed a critical hit.
+pub fn on_critical_strike(stack: Tag, rules: Rules) -> (Tag, bool) {
     let id = item_id(stack) else return unchanged(stack)
-    if not tracked_kind(id, rules) {
+    if not is_critical_weapon(id) or not rules.count_critical_strikes {
         return unchanged(stack)
     }
-    if not rules.count_wear and not rules.count_repairs {
+    var rec = record_of(stack)
+    rec.crits += 1
+    return finish(stack, rec, rules)
+}
+
+/// A fishing rod reeled in a fish.
+pub fn on_fish_caught(stack: Tag, rules: Rules) -> (Tag, bool) {
+    let id = item_id(stack) else return unchanged(stack)
+    if not is_fishing_rod(id) or not rules.count_fish_caught {
         return unchanged(stack)
     }
-    let rec = read_record(stack) else return unchanged(stack)
-    let damage = stack_damage(stack)
-    if damage == rec.damage {
+    var rec = record_of(stack)
+    rec.fish += 1
+    return finish(stack, rec, rules)
+}
+
+/// An elytra spent `duration_ms` milliseconds gliding.
+pub fn on_flight_time(stack: Tag, duration_ms: i64, rules: Rules) -> (Tag, bool) {
+    if duration_ms <= 0 {
         return unchanged(stack)
     }
-    let next = reconciled(rec, damage, rules)
-    return finish(stack, next, rules)
+    let id = item_id(stack) else return unchanged(stack)
+    if not is_elytra(id) or not rules.count_flight_time {
+        return unchanged(stack)
+    }
+    var rec = record_of(stack)
+    rec.flight += duration_ms
+    return finish(stack, rec, rules)
+}
+
+/// An axe stripped a log, wood, stem, hyphae or bamboo block.
+pub fn on_log_stripped(stack: Tag, rules: Rules) -> (Tag, bool) {
+    let id = item_id(stack) else return unchanged(stack)
+    if not is_axe(id) or not rules.count_logs_stripped {
+        return unchanged(stack)
+    }
+    var rec = record_of(stack)
+    rec.logs += 1
+    return finish(stack, rec, rules)
+}
+
+/// Shears sheared an adult sheep with wool.
+pub fn on_sheep_sheared(stack: Tag, rules: Rules) -> (Tag, bool) {
+    let id = item_id(stack) else return unchanged(stack)
+    if not is_shears(id) or not rules.count_sheep_sheared {
+        return unchanged(stack)
+    }
+    var rec = record_of(stack)
+    rec.sheep += 1
+    return finish(stack, rec, rules)
+}
+
+/// A trident was thrown.
+pub fn on_trident_thrown(stack: Tag, rules: Rules) -> (Tag, bool) {
+    let id = item_id(stack) else return unchanged(stack)
+    if not is_trident(id) or not rules.count_trident_thrown {
+        return unchanged(stack)
+    }
+    var rec = record_of(stack)
+    rec.tridents += 1
+    return finish(stack, rec, rules)
+}
+
+/// A bow or crossbow shot an arrow.
+pub fn on_arrow_shot(stack: Tag, rules: Rules) -> (Tag, bool) {
+    let id = item_id(stack) else return unchanged(stack)
+    if not is_bow_or_crossbow(id) or not rules.count_arrows_shot {
+        return unchanged(stack)
+    }
+    var rec = record_of(stack)
+    rec.arrows += 1
+    return finish(stack, rec, rules)
 }
 
 /// Removes the record and our tooltip lines. Other data stays.

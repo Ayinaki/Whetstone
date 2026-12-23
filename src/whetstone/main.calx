@@ -1,12 +1,11 @@
-// Whetstone: a service record on every tool, weapon and piece of armour.
+// Whetstone: stat counters stored on tools, weapons, armour and other gear.
 module whetstone.main
 
-import calcite.{AbiError, GAME_MODE_CREATIVE, GAME_MODE_SPECTATOR, GlobalCtx, Inventory, Player, RegionCtx}
-import calcite.attrs.{Access, Priority, config, on, permission, plugin, task}
-import calcite.kit.{CommandInput, Event, Part, TaskOn, Text, arg_spec, arg_text, command_spec, from_bytes, is_command, reply, suggest, to_bytes}
-import std.bytes.{put_u64_le, u64_le}
+import calcite.{AbiError, BlockPos, Entity, GAME_MODE_CREATIVE, GAME_MODE_SPECTATOR, GlobalCtx, HAND_MAIN, HAND_OFF, Inventory, Player, RegistryEntry, RegionCtx, World}
+import calcite.attrs.{Access, Priority, config, on, permission, plugin}
+import calcite.kit.{CommandInput, Event, Part, Text, arg_spec, arg_text, command_spec, from_bytes, is_command, reply, suggest, to_bytes}
 import std.nbt.{Tag}
-import whetstone.core.{Record, Rules, clear_record, is_armour, is_tool, is_weapon, item_id, on_block_break, on_damage_dealt, on_damage_taken, on_kill, on_settle, read_record, record_empty, report_lines}
+import whetstone.core.{Record, Rules, clear_record, is_axe, is_boss, is_damage_taken_item, is_hoe, is_mine_tool, is_sheep, is_shears, is_strippable_log, is_weapon, item_id, on_block_break, on_damage_dealt, on_damage_taken, on_kill, on_log_stripped, on_sheep_sheared, read_record, record_empty, report_lines, sheep_shearable}
 
 @plugin(id: "whetstone", name: "Whetstone", version: "0.1.0")
 pub struct Whetstone {
@@ -18,31 +17,40 @@ pub struct Whetstone {
     blocks: Blocks
     kills: Kills
     hit: Hit
-    settle: Settle
+    interact_block: InteractBlock
+    interact_entity: InteractEntity
 }
 
 @config
 pub struct Config {
-    /// Count blocks broken with tools.
-    pub count_blocks: bool = true
-    /// Count mobs killed with weapons.
-    pub count_kills: bool = true
-    /// Count damage dealt with weapons.
-    pub count_damage_dealt: bool = true
-    /// Count damage taken while wearing armour.
+    /// Count arrows shot with bows and crossbows.
+    pub count_arrows_shot: bool = true
+    /// Count blocks mined with axes, hoes, pickaxes, shears and shovels.
+    pub count_blocks_mined: bool = true
+    /// Count critical strikes with axes, maces, spears, swords and tridents.
+    pub count_critical_strikes: bool = true
+    /// Count mature crops harvested with hoes.
+    pub count_crops_harvested: bool = true
+    /// Count damage done with axes, bows, crossbows, maces, spears, swords and tridents.
+    pub count_damage_done: bool = true
+    /// Count damage taken by armour and shields.
     pub count_damage_taken: bool = true
-    /// Count durability lost on tracked items.
-    pub count_wear: bool = true
-    /// Count durability restored by repairs.
-    pub count_repairs: bool = true
-    /// Track tools such as pickaxes, shovels, hoes, axes, shears, flint and steel, fishing rods, shields and brushes.
-    pub track_tools: bool = true
-    /// Track weapons such as swords, axes, bows, crossbows, tridents and maces.
-    pub track_weapons: bool = true
-    /// Track armour such as helmets, chestplates, leggings, boots and elytra.
-    pub track_armour: bool = true
-    /// Point thresholds for the ranks after Fresh, from lowest to highest.
-    pub rank_thresholds: List<i64> = [25, 100, 400, 1500, 5000]
+    /// Count Ender Dragon, Wither, Elder Guardian and Warden kills with weapons.
+    pub count_boss_kills: bool = true
+    /// Count fish caught with fishing rods.
+    pub count_fish_caught: bool = true
+    /// Count elytra flight time.
+    pub count_flight_time: bool = true
+    /// Count logs stripped with axes.
+    pub count_logs_stripped: bool = true
+    /// Count mobs killed with weapons.
+    pub count_mob_kills: bool = true
+    /// Count players killed with weapons.
+    pub count_player_kills: bool = true
+    /// Count adult sheep sheared with shears.
+    pub count_sheep_sheared: bool = true
+    /// Count tridents thrown.
+    pub count_trident_thrown: bool = true
     /// Tooltip style: "lines" shows one line per stat, "compact" shows one line.
     pub tooltip_style: String = "lines"
 }
@@ -58,26 +66,21 @@ pub struct ReloadPermission {}
 
 fn rules_from(cfg: Config) -> Rules {
     return Rules {
-        count_blocks: cfg.count_blocks,
-        count_kills: cfg.count_kills,
-        count_damage_dealt: cfg.count_damage_dealt,
+        count_arrows_shot: cfg.count_arrows_shot,
+        count_blocks_mined: cfg.count_blocks_mined,
+        count_critical_strikes: cfg.count_critical_strikes,
+        count_crops_harvested: cfg.count_crops_harvested,
+        count_damage_done: cfg.count_damage_done,
         count_damage_taken: cfg.count_damage_taken,
-        count_wear: cfg.count_wear,
-        count_repairs: cfg.count_repairs,
-        track_tools: cfg.track_tools,
-        track_weapons: cfg.track_weapons,
-        track_armour: cfg.track_armour,
-        rank_thresholds: cfg.rank_thresholds.copy(),
+        count_boss_kills: cfg.count_boss_kills,
+        count_fish_caught: cfg.count_fish_caught,
+        count_flight_time: cfg.count_flight_time,
+        count_logs_stripped: cfg.count_logs_stripped,
+        count_mob_kills: cfg.count_mob_kills,
+        count_player_kills: cfg.count_player_kills,
+        count_sheep_sheared: cfg.count_sheep_sheared,
+        count_trident_thrown: cfg.count_trident_thrown,
         tooltip_style: cfg.tooltip_style.copy(),
-    }
-}
-
-fn schedule_settle(ctx: RegionCtx, player: Player, slot: u32) {
-    var captures = List<u8>()
-    put_u64_le(mut captures, player.raw)
-    captures.push(u8.wrap(slot))
-    if let err(_) = Settle.after(ctx, TaskOn.Player(player), 1, 0, captures) {
-        return
     }
 }
 
@@ -101,15 +104,20 @@ pub fn blocks(ctx: RegionCtx, e: Event) ! AbiError {
     }
     let stack = try from_bytes(raw)
     let id = item_id(stack) else return
-    if not (rules.track_tools and is_tool(id)) {
+    if not is_mine_tool(id) {
         return
     }
-    let (updated, changed) = on_block_break(stack, rules)
+    var state_text = String()
+    if is_hoe(id) {
+        let state = e.get<u32>("state") else return
+        state_text = match ctx.block_state_name(state) {
+            ok(name) => name,
+            err(_) => return,
+        }
+    }
+    let (updated, changed) = on_block_break(stack, state_text, rules)
     if changed {
         try ctx.inventory_set(bag, slot, to_bytes(updated))
-    }
-    if rules.count_wear or rules.count_repairs {
-        schedule_settle(ctx, player, slot)
     }
 }
 
@@ -123,6 +131,19 @@ fn weapon_id_of(e: Event) -> String? {
     return none
 }
 
+fn killed_boss(ctx: RegionCtx, e: Event) -> bool ! AbiError {
+    let raw = e.get<u64>("entity") else return false
+    let snap = match ctx.entity_snapshot(Entity { raw: raw }) {
+        ok(found) => found,
+        err(_) => return false,
+    }
+    let kind = match ctx.id_name(RegistryEntry { raw: snap.kind }) {
+        ok(name) => name,
+        err(_) => return false,
+    }
+    return is_boss(kind)
+}
+
 // One kill counts once, on the stack the killer actually used.
 @on("entity_death")
 pub fn kills(ctx: RegionCtx, e: Event) ! AbiError {
@@ -132,10 +153,10 @@ pub fn kills(ctx: RegionCtx, e: Event) ! AbiError {
         return
     }
     let weapon_id = weapon_id_of(e) else return
-    let rules = rules_from(try Config.get(ctx))
-    if not (rules.track_weapons and is_weapon(weapon_id)) {
+    if not is_weapon(weapon_id) {
         return
     }
+    let rules = rules_from(try Config.get(ctx))
     let bag = try ctx.player_inventory(killer)
     var slot = try ctx.player_selected_slot(killer)
     var found = false
@@ -168,12 +189,10 @@ pub fn kills(ctx: RegionCtx, e: Event) ! AbiError {
         return
     }
     let stack = try from_bytes(raw)
-    let (updated, changed) = on_kill(stack, rules)
+    let boss = try killed_boss(ctx, e)
+    let (updated, changed) = on_kill(stack, rules, boss)
     if changed {
         try ctx.inventory_set(bag, slot, to_bytes(updated))
-    }
-    if rules.count_wear or rules.count_repairs {
-        schedule_settle(ctx, killer, slot)
     }
 }
 
@@ -200,42 +219,45 @@ fn count_dealt(ctx: RegionCtx, p: Player, amount: f32, rules: Rules) ! AbiError 
     }
     let stack = try from_bytes(raw)
     let id = item_id(stack) else return
-    if not (rules.track_weapons and is_weapon(id)) {
+    if not is_weapon(id) {
         return
     }
     let (updated, changed) = on_damage_dealt(stack, amount, rules)
     if changed {
         try ctx.inventory_set(bag, slot, to_bytes(updated))
     }
-    if rules.count_wear or rules.count_repairs {
-        schedule_settle(ctx, p, slot)
-    }
 }
 
 fn count_taken(ctx: RegionCtx, p: Player, amount: f32, rules: Rules) ! AbiError {
     let bag = try ctx.player_inventory(p)
+    let selected = try ctx.player_selected_slot(p)
+    var slots = List<u32>()
     for slot in 36u32..40u32 {
+        slots.push(slot)
+    }
+    slots.push(selected)
+    if selected != 40u32 {
+        slots.push(40u32)
+    }
+    for slot in slots {
         let raw = try ctx.inventory_get(bag, slot)
         if raw.is_empty() {
             continue
         }
         let stack = try from_bytes(raw)
         let id = item_id(stack) else continue
-        if not (rules.track_armour and is_armour(id)) {
+        if not is_damage_taken_item(id) {
             continue
         }
         let (updated, changed) = on_damage_taken(stack, amount, rules)
         if changed {
             try ctx.inventory_set(bag, slot, to_bytes(updated))
         }
-        if rules.count_wear or rules.count_repairs {
-            schedule_settle(ctx, p, slot)
-        }
     }
 }
 
-// Damage dealt to a weapon in hand and damage taken by worn armour. The event is not
-// dispatched by the server yet; the handler is ready for when it is.
+// Damage done to a weapon in hand and damage taken by worn armour and held shields. The server
+// defines this event but does not dispatch it yet; the handler is ready for when it does.
 @on("entity_damage", priority: Priority.Observe)
 pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
     if try ctx.event_cancelled() {
@@ -266,25 +288,112 @@ pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
     }
 }
 
-// Runs one tick after a count event to catch the wear that the server applies to the stack.
-@task
-pub fn settle(ctx: RegionCtx, captures: List<u8>) ! AbiError {
-    if captures.len() != 9 {
+fn hand_slot(ctx: RegionCtx, player: Player, hand: u32) -> u32 ! AbiError {
+    if hand == HAND_OFF {
+        return 40u32
+    }
+    return try ctx.player_selected_slot(player)
+}
+
+// Axe use on a log is observed after cancellation is settled. The block at the clicked
+// position must still be an unstripped log, wood, stem, hyphae or bamboo block.
+@on("player_interact_block", priority: Priority.Observe)
+pub fn interact_block(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() {
         return
     }
-    let player = Player { raw: u64_le(captures.copy(), 0) }
-    let slot = u32(captures[8])
-    let rules = rules_from(try Config.get(ctx))
-    if not rules.count_wear and not rules.count_repairs {
+    let player = e.player("player") else return
+    let mode = try ctx.player_game_mode(player)
+    if mode == GAME_MODE_CREATIVE or mode == GAME_MODE_SPECTATOR {
         return
     }
-    let ok(bag) = ctx.player_inventory(player) else return
-    let ok(raw) = ctx.inventory_get(bag, slot) else return
+    let hand = e.get<u32>("hand") ?? HAND_MAIN
+    let bag = try ctx.player_inventory(player)
+    let slot = try hand_slot(ctx, player, hand)
+    let raw = try ctx.inventory_get(bag, slot)
     if raw.is_empty() {
         return
     }
-    let ok(stack) = from_bytes(raw) else return
-    let (updated, changed) = on_settle(stack, rules)
+    let stack = try from_bytes(raw)
+    let id = item_id(stack) else return
+    if not is_axe(id) {
+        return
+    }
+    let rules = rules_from(try Config.get(ctx))
+    if not rules.count_logs_stripped {
+        return
+    }
+    let pos = e.get<BlockPos>("pos") else return
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let state = match ctx.block_get(world, pos) {
+        ok(found) => found,
+        err(_) => return,
+    }
+    let state_text = match ctx.block_state_name(state) {
+        ok(name) => name,
+        err(_) => return,
+    }
+    if not is_strippable_log(state_text) {
+        return
+    }
+    let (updated, changed) = on_log_stripped(stack, rules)
+    if changed {
+        try ctx.inventory_set(bag, slot, to_bytes(updated))
+    }
+}
+
+// Shears use on an adult, unsheared sheep is observed after cancellation is settled.
+@on("player_interact_entity", priority: Priority.Observe)
+pub fn interact_entity(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() {
+        return
+    }
+    let player = e.player("player") else return
+    let mode = try ctx.player_game_mode(player)
+    if mode == GAME_MODE_CREATIVE or mode == GAME_MODE_SPECTATOR {
+        return
+    }
+    let hand = e.get<u32>("hand") ?? HAND_MAIN
+    let bag = try ctx.player_inventory(player)
+    let slot = try hand_slot(ctx, player, hand)
+    let raw = try ctx.inventory_get(bag, slot)
+    if raw.is_empty() {
+        return
+    }
+    let stack = try from_bytes(raw)
+    let id = item_id(stack) else return
+    if not is_shears(id) {
+        return
+    }
+    let rules = rules_from(try Config.get(ctx))
+    if not rules.count_sheep_sheared {
+        return
+    }
+    let raw_entity = e.get<u64>("entity") else return
+    let entity = Entity { raw: raw_entity }
+    let snap = match ctx.entity_snapshot(entity) {
+        ok(found) => found,
+        err(_) => return,
+    }
+    let kind = match ctx.id_name(RegistryEntry { raw: snap.kind }) {
+        ok(name) => name,
+        err(_) => return,
+    }
+    if not is_sheep(kind) {
+        return
+    }
+    let nbt_bytes = match ctx.entity_nbt_read(entity) {
+        ok(bytes) => bytes,
+        err(_) => return,
+    }
+    let nbt = match from_bytes(nbt_bytes) {
+        ok(tag) => tag,
+        err(_) => return,
+    }
+    if not sheep_shearable(nbt) {
+        return
+    }
+    let (updated, changed) = on_sheep_sheared(stack, rules)
     if changed {
         try ctx.inventory_set(bag, slot, to_bytes(updated))
     }
@@ -297,7 +406,7 @@ fn on_off(value: bool) -> String {
     return String("off")
 }
 
-/// What the held stack's record says, or that it has none yet.
+/// What the held stack's record says, including zero values for enabled stats.
 fn show_record(ctx: RegionCtx, bag: Inventory, slot: u32, rules: Rules) ! Text {
     let raw = try ctx.inventory_get(bag, slot)
     if raw.is_empty() {
@@ -309,11 +418,10 @@ fn show_record(ctx: RegionCtx, bag: Inventory, slot: u32, rules: Rules) ! Text {
         some(found) => found,
         none => Record {},
     }
-    if record_empty(rec) {
-        try reply(ctx, Text.plain("This item has no Whetstone record yet."), false)
-        return
-    }
     try reply(ctx, Text.plain("Whetstone record for {id}"), false)
+    if record_empty(rec) {
+        try reply(ctx, Text.plain("No counts recorded yet."), false)
+    }
     for line in report_lines(rec, rules) {
         try reply(ctx, Text.plain(line), false)
     }
@@ -338,9 +446,8 @@ fn show_reload(ctx: RegionCtx, rules: Rules) ! Text {
     try reply(ctx, Text.plain("Whetstone reads config.toml when the plugin loads."), false)
     try reply(ctx, Text.plain("Run /calcite plugin reload whetstone to apply edits."), false)
     let style = if rules.tooltip_style == "compact" { String("compact") } else { String("lines") }
-    let counts = "blocks {on_off(rules.count_blocks)}, kills {on_off(rules.count_kills)}, damage dealt {on_off(rules.count_damage_dealt)}, damage taken {on_off(rules.count_damage_taken)}, durability lost {on_off(rules.count_wear)}, repairs {on_off(rules.count_repairs)}"
-    let kinds = "tools {on_off(rules.track_tools)}, weapons {on_off(rules.track_weapons)}, armour {on_off(rules.track_armour)}"
-    try reply(ctx, Text.plain("Active settings: {style} tooltip. Counts: {counts}. Kinds: {kinds}."), false)
+    let counts = "arrows shot {on_off(rules.count_arrows_shot)}, blocks mined {on_off(rules.count_blocks_mined)}, critical strikes {on_off(rules.count_critical_strikes)}, crops harvested {on_off(rules.count_crops_harvested)}, damage done {on_off(rules.count_damage_done)}, damage taken {on_off(rules.count_damage_taken)}, boss kills {on_off(rules.count_boss_kills)}, fish caught {on_off(rules.count_fish_caught)}, flight time {on_off(rules.count_flight_time)}, logs stripped {on_off(rules.count_logs_stripped)}, mob kills {on_off(rules.count_mob_kills)}, player kills {on_off(rules.count_player_kills)}, sheep sheared {on_off(rules.count_sheep_sheared)}, trident thrown {on_off(rules.count_trident_thrown)}"
+    try reply(ctx, Text.plain("Active settings: {style} tooltip. Counts: {counts}."), false)
 }
 
 fn run(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {

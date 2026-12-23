@@ -1,25 +1,33 @@
 # Whetstone
 
-Whetstone gives every tool, weapon and piece of armour a service record that stays on the item. Trade it, drop it or store it in a chest, and its history goes with it.
+Whetstone gives tools, weapons, armour and other gear stat counters that stay on the item. Trade it, drop it or store it in a chest, and its history goes with it.
 
-## Service records
+## Stats
 
 Whetstone counts what an item has done over its lifetime:
 
-- Blocks broken with tools
-- Mobs killed with weapons
-- Damage dealt with weapons
-- Damage taken while wearing armour
-- Durability lost
-- Durability restored by repairs
+- Arrows shot with bows and crossbows
+- Blocks mined with axes, hoes, pickaxes, shears and shovels
+- Critical strikes with axes, maces, spears, swords and tridents
+- Crops harvested with hoes
+- Damage done with axes, bows, crossbows, maces, spears, swords and tridents
+- Damage taken by armour and shields
+- Boss kills with weapons: Ender Dragon, Wither, Elder Guardian and Warden
+- Fish caught with fishing rods
+- Flight time on elytra
+- Logs stripped with axes
+- Mob kills with weapons
+- Player kills with weapons
+- Sheep sheared with shears
+- Tridents thrown
 
-Each count can be turned on or off in `plugins/whetstone/config.toml`. Creative and spectator players are skipped.
+Each stat can be turned on or off in `plugins/whetstone/config.toml`. Creative and spectator players are skipped.
 
-## Ranks and tooltips
+## Tooltips
 
-Points are the sum of all counters on the item. Ranks grow from Fresh to Whetted, Honed, Tempered, Keen and Peerless. Default thresholds are 25, 100, 400, 1500 and 5000 points, and the list is editable in the config.
+Lore shows only enabled stats above zero. Pick `lines` for one gray line per stat, or `compact` for a single gold line. Items with no counted stats look exactly like normal items. Existing lore, components and custom data keys stay untouched.
 
-Tools, weapons and armour show a short tooltip while they have a record. Pick `lines` for a rank line plus one line per stat, or `compact` for a single line. Items with no record look exactly like normal items. Existing lore, components and custom data keys stay untouched.
+`/whetstone inspect` shows every enabled stat on the held item, including zeros.
 
 ## Commands
 
@@ -29,6 +37,10 @@ Tools, weapons and armour show a short tooltip while they have a record. Pick `l
 
 After editing the config, apply it with `/calcite plugin reload whetstone` or restart the server.
 
+## Live server limits
+
+The current Calcite server does not dispatch events for several stats. Blocks mined, crops harvested, logs stripped, sheep sheared, mob kills and boss kills can grow in live play. Damage done and damage taken wait for `entity_damage` to be dispatched. Critical strikes, arrows shot, fish caught, flight time, player kills and trident thrown also wait for server events or data that do not exist yet.
+
 ## Requirements
 
-Calcite server with plugin API 1.0. The bundle contains the Windows x64 native library.
+Calcite server with plugin API 1.0. The bundle contains the native library for its platform.
