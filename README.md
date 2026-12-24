@@ -4,7 +4,7 @@ Whetstone gives tools, weapons, armour and other gear stat counters. The record 
 
 Each record holds lifetime totals and shows the enabled ones in a short tooltip. An item that has never done tracked work has no record and looks exactly like a normal item.
 
-Whetstone is a plugin for the Calcite Minecraft server. It is written in Calx against the documented plugin API and is licensed under MIT.
+Whetstone is a plugin for the Calcite Minecraft server. It is written in Calx against the documented plugin API and is released under the GNU General Public License v3.
 
 ## What it tracks
 
@@ -177,8 +177,8 @@ The Linux bundles use the same release flags, with `--cpu x86-64-v2` only for Li
 - `dist/whetstone.calcite`: packaged Windows x64 bundle.
 - `dist/whetstone-linux-x64.calcite`: packaged Linux x86-64 bundle.
 - `dist/whetstone-linux-arm64.calcite`: packaged Linux ARM64 bundle.
-- `LICENSE`: license text.
+- `LICENSE`: GNU General Public License v3 text.
 
 ## License
 
-MIT. See `LICENSE`.
+Whetstone is released under the GNU General Public License v3. See `LICENSE`.
