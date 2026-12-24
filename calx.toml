@@ -4,4 +4,4 @@ version = "0.1.0"
 allow_unsafe_modules = ["calcite.abi"]
 
 [dependencies]
-calcite = { path = "../calcite/plugins/sdk" }
+calcite = { path = "sdk" }

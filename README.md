@@ -129,6 +129,8 @@ These come from capabilities the current plugin API does not offer:
 
 ## Build and test
 
+The repository vendors Calcite's plugin SDK under `sdk/` (MIT, see `sdk/LICENSE`), so the plugin builds without a Calcite checkout.
+
 Build the plugin library and run the unit tests from the repository root:
 
 ```sh
@@ -138,32 +140,34 @@ calx test src/whetstone/core_test.calx
 
 `src/whetstone/core_test.calx` holds the pure logic tests for records, stat counts, crop and log parsing, sheep data, tooltips and reset.
 
-The integration test loads the built plugin into Calcite's `PluginHost` in a scratch copy of the loader sources, as `docs/plugins/testing.md` describes, and drives real block break, kill, damage, interact filter, command, config and reload flows:
+The integration test loads the built plugin into Calcite's `PluginHost` in a scratch copy of the loader sources and drives real block break, kill, damage, interact filter, command, config and reload flows:
 
 ```sh
 bash tests/run_host_test.sh
 ```
 
-The script uses `CALCITE_SRC`, `CALX` and `WHETSTONE_TEST_SCRATCH` if you need to point at another Calcite checkout, calx binary or scratch folder. It builds the plugin with `CALX`, then runs the host test with `CALX_HOST`. When the calx install keeps the previous nightly in `.update/old`, `CALX_HOST` defaults to that copy, because the Calcite checkout at the minimum supported commit does not build with newer nightly borrow rules in `storage/chunk.calx` and `server/chunk_jobs.calx`.
+The script needs a Calcite checkout for the `PluginHost` sources. It uses `CALCITE_SRC` (default `../calcite`), `CALX` (default `calx`) and `WHETSTONE_TEST_SCRATCH` (default a temporary folder that is removed on exit). It builds the plugin with `CALX`, then runs the host test with `CALX_HOST`. When the calx install keeps the previous nightly in `.update/old`, `CALX_HOST` defaults to that copy, because the Calcite checkout at the minimum supported commit does not build with newer nightly borrow rules in `storage/chunk.calx` and `server/chunk_jobs.calx`.
 
-To make the installable bundle:
+To make the installable bundle, build the release library and pack it:
 
 ```sh
+calx build --release --plugin --plugin-interrupt --safe-only --cpu x86-64-v2 src/whetstone/main.calx -o build/windows-x64.dll
 mkdir -p package/native package/assets
 cp plugin.toml package/
-cp build/whetstone.dll package/native/windows-x64.dll
+cp build/windows-x64.dll package/native/windows-x64.dll
 cp assets/description.md package/assets/
 calcite --pack-plugin package
 ```
 
 `--pack-plugin` writes `package.calcite` beside the folder. Copy it to `dist/whetstone.calcite` for a release.
 
-The Linux bundles use the flags Calcite's `publish-plugin.yml` uses: `--release --plugin --plugin-interrupt --safe-only`, plus `--cpu x86-64-v2` for Linux x86-64. Pack each library as `package/native/linux-x64.so` or `package/native/linux-arm64.so`.
+The Linux bundles use the same release flags, with `--cpu x86-64-v2` only for Linux x86-64. Pack each library as `package/native/linux-x64.so` or `package/native/linux-arm64.so`.
 
 ## Files
 
 - `plugin.toml`: plugin manifest and store listing data.
 - `calx.toml`: Calx package manifest and SDK dependency.
+- `sdk/`: vendored Calcite plugin SDK.
 - `src/whetstone/core.calx`: pure record, stat, storage and tooltip logic.
 - `src/whetstone/main.calx`: plugin declaration, config, events and commands.
 - `src/whetstone/core_test.calx`: unit tests for the core logic.
@@ -173,6 +177,7 @@ The Linux bundles use the flags Calcite's `publish-plugin.yml` uses: `--release 
 - `dist/whetstone.calcite`: packaged Windows x64 bundle.
 - `dist/whetstone-linux-x64.calcite`: packaged Linux x86-64 bundle.
 - `dist/whetstone-linux-arm64.calcite`: packaged Linux ARM64 bundle.
+- `LICENSE`: license text.
 
 ## License
 

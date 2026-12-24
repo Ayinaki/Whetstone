@@ -1,10 +1,11 @@
 # Build output
 build/
+package/
 *.pdb
 *.lib
 *.exp
-*.h
+/whetstone.dll
+/whetstone.h
 
-# Local tooling and scratch folders
-package/
+# Local scratch folders
 .scratch/
