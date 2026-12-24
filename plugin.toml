@@ -7,7 +7,7 @@ capabilities = ["events", "commands", "world_write"]
 [directory]
 summary = "Track ToolStats-style stat counters on tools, weapons, armour and other gear"
 category = "gameplay"
-tags = ["tools", "weapons", "armour", "items", "stats", "mining", "farming"]
+tags = ["tools", "weapons", "armour", "stats", "mining"]
 license = "GPL-3.0-only"
 description_file = "assets/description.md"
 commands = [

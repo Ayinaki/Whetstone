@@ -53,18 +53,10 @@ Whetstone writes its lines into the item's `minecraft:lore` component. Other lor
 
 ## Install
 
-Ready-to-install bundles are in `dist/`:
-
-| File | Platform |
-| --- | --- |
-| `dist/whetstone.calcite` | Windows x64 |
-| `dist/whetstone-linux-x64.calcite` | Linux x86-64 |
-| `dist/whetstone-linux-arm64.calcite` | Linux ARM64 |
-
-The Linux builds need glibc 2.34 or later.
+The ready-to-install bundle is `dist/whetstone.calcite`. It holds the Windows x64, Linux x86-64 and Linux ARM64 libraries, and Calcite loads the one for its system. The Linux builds need glibc 2.34 or later.
 
 1. Stop the server.
-2. Copy the bundle for your platform into the server's `plugins` folder as `plugins/whetstone.calcite`. Do not unpack it.
+2. Copy `dist/whetstone.calcite` into the server's `plugins` folder as `plugins/whetstone.calcite`. Do not unpack it.
 3. If `require-trusted-plugins=true` is set in `calcite.properties`, add `whetstone` to `trusted-plugins`.
 4. Start the server. Whetstone writes its config to `plugins/whetstone/config.toml`.
 5. In game, hold a tool, weapon, piece of armour or other tracked item and run `/whetstone inspect`.
@@ -148,20 +140,22 @@ bash tests/run_host_test.sh
 
 The script needs a Calcite checkout for the `PluginHost` sources. It uses `CALCITE_SRC` (default `../calcite`), `CALX` (default `calx`) and `WHETSTONE_TEST_SCRATCH` (default a temporary folder that is removed on exit). It builds the plugin with `CALX`, then runs the host test with `CALX_HOST`. When the calx install keeps the previous nightly in `.update/old`, `CALX_HOST` defaults to that copy, because the Calcite checkout at the minimum supported commit does not build with newer nightly borrow rules in `storage/chunk.calx` and `server/chunk_jobs.calx`.
 
-To make the installable bundle, build the release library and pack it:
+To make the installable bundle, build the release libraries and pack them together:
 
 ```sh
 calx build --release --plugin --plugin-interrupt --safe-only --cpu x86-64-v2 src/whetstone/main.calx -o build/windows-x64.dll
 mkdir -p package/native package/assets
 cp plugin.toml package/
 cp build/windows-x64.dll package/native/windows-x64.dll
+cp build/linux-x64.so package/native/linux-x64.so
+cp build/linux-arm64.so package/native/linux-arm64.so
 cp assets/description.md package/assets/
 calcite --pack-plugin package
 ```
 
 `--pack-plugin` writes `package.calcite` beside the folder. Copy it to `dist/whetstone.calcite` for a release.
 
-The Linux bundles use the same release flags, with `--cpu x86-64-v2` only for Linux x86-64. Pack each library as `package/native/linux-x64.so` or `package/native/linux-arm64.so`.
+The Linux libraries use the same release flags, with `--cpu x86-64-v2` only for Linux x86-64.
 
 ## Files
 
@@ -174,9 +168,7 @@ The Linux bundles use the same release flags, with `--cpu x86-64-v2` only for Li
 - `tests/whetstone_host_test.calx`: PluginHost integration test.
 - `tests/run_host_test.sh`: runs the integration test in a scratch copy.
 - `assets/description.md`: store description used by the bundle.
-- `dist/whetstone.calcite`: packaged Windows x64 bundle.
-- `dist/whetstone-linux-x64.calcite`: packaged Linux x86-64 bundle.
-- `dist/whetstone-linux-arm64.calcite`: packaged Linux ARM64 bundle.
+- `dist/whetstone.calcite`: packaged bundle with Windows x64, Linux x86-64 and Linux ARM64 libraries.
 - `LICENSE`: GNU General Public License v3 text.
 
 ## License
